@@ -648,13 +648,13 @@ function writesToPersistentTable(sqlText: string): boolean {
   //
   // The target character class is UNICODE-aware (\p{L} letters, \p{M}
   // combining marks, \p{N} digits). SQL Server accepts unbracketed regular
-  // identifiers in any script — `UPDATE ลูกค้า SET …`, `SELECT 1 INTO Tablé` —
-  // and an ASCII-only class failed to match them at all, so the write was never
-  // seen. Confirmed live before the fix: in read-only mode
-  // `SELECT 1 AS a INTO ตารางใหม่` created a persistent table and
-  // `DECLARE @x int; UPDATE ลูกค้า SET …` modified a row (only the database
-  // login's own permissions stopped it). Thai needs \p{M}: the vowel in ลู is a
-  // combining mark, not a letter.
+  // identifiers in any script (Thai, CJK, accented Latin such as `SELECT 1
+  // INTO Tablé`), and an ASCII-only class failed to match them at all, so the
+  // write was never seen. Confirmed live before the fix: in read-only mode a
+  // `SELECT ... INTO` a Thai-named table created a persistent table and an
+  // `UPDATE` of a Thai-named table modified a row (only the database login's
+  // own permissions stopped it). Thai needs \p{M}: many Thai vowel and tone
+  // signs are combining marks, not letters.
   const T = String.raw`(\[?[@#]{0,2}[\p{L}\p{M}\p{N}_$.\[\]]+)`;
   const KW = String.raw`(?<![A-Z0-9_])`;
   const targetedWrites = [

@@ -8,10 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-13
+
 A large feature release that closes the gaps from the feature-gap review:
 multi-connection, policy-controlled access, execution plans, write
 confirmation, an HTTP transport with authentication, and many new tools.
-Verified with the offline battery (162/162), a live integration test (12/12),
+Verified with the offline battery (165/165), a live integration test (12/12),
 and live end-to-end batteries against SQL Server 2022 as a least-privilege
 login: tools, policy bypass attempts, RLS, write confirmation, HTTP auth,
 hot reload and the Docker image.
@@ -22,8 +24,8 @@ hot reload and the Docker image.
   persistent-table detector used ASCII-only identifier patterns, so a write to
   a table whose name uses another script (Thai, accented Latin, CJK, ...) was
   not recognised as a write. Confirmed live: with a login that can write,
-  `SELECT 1 AS a INTO ตารางใหม่` created a table and
-  `DECLARE @x int; UPDATE ลูกค้า SET ... ; SELECT 1` modified a row in
+  `SELECT 1 AS a INTO <Thai table name>` created a table and
+  `DECLARE @x int; UPDATE <Thai table name> SET ... ; SELECT 1` modified a row in
   read-only mode. A least-privilege login (the documented primary control)
   blocked both. The patterns are now Unicode-aware, and regression cases were
   added to the battery.
@@ -35,7 +37,7 @@ hot reload and the Docker image.
   verified against the compiled plan, which fail closed; session context for
   Row-Level Security; write confirmation; HTTP authentication with Host/Origin
   checks and per-session identity binding.
-- Found and fixed during this work, before release:
+- Found and fixed during development, before this release:
   - Dry runs and actual plans could be escaped with an embedded `COMMIT`, or
     by a trigger running `WHILE @@TRANCOUNT > 0 COMMIT`. They now refuse
     transaction-control statements. On write-enabled connections they also
@@ -97,8 +99,8 @@ hot reload and the Docker image.
   audit entries, optional OpenTelemetry spans, cancellation of SQL when the
   client cancels a call, a Dockerfile (non-root) with a GHCR publish workflow,
   and a live SQL Server integration test in CI. The Docker publish workflow and
-  the CI integration job have not run on GitHub yet; both were exercised
-  locally.
+  the CI integration job run on GitHub for the first time with this release;
+  both were exercised locally beforehand.
 
 ### Fixed
 
@@ -335,7 +337,8 @@ security-validation 117/117, live pentest 59/59, functional e2e 105/105.
 - Lock, blocking, and deadlock monitoring for SQL Server 2019/2022/2025
   (all editions incl. Express) with version/edition detection.
 
-[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.4...HEAD
+[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.4...v2.1.0
 [2.0.4]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.1...v2.0.2

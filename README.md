@@ -562,8 +562,8 @@ docker run -d -p 8080:8080 \
 The image runs as the unprivileged `node` user and has a health check in HTTP
 mode. `/data/audit` and `/data/export` are writable for the audit file and
 exports. [.github/workflows/docker.yml](.github/workflows/docker.yml) publishes
-it to `ghcr.io/<owner>/mssql-mcp-server` when a `v*` tag is pushed; the first
-published image arrives with the next tagged release.
+it to `ghcr.io/piyapatrag/mssql-mcp-server` when a `v*` tag is pushed, starting
+with v2.1.0.
 
 ## Observability
 

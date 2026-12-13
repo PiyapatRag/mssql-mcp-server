@@ -227,7 +227,7 @@ check("injection via semicolon rejected", quoteOk("Orders; DROP TABLE Users--"),
 check("injection via quote rejected", quoteOk("Orders' OR '1'='1"), false);
 check("four-part (linked server) name rejected", quoteOk("server.db.dbo.Orders"), false);
 check("three-part db.schema.table accepted", quoteOk("McpTest.dbo.Orders"), true);
-check("Thai table name accepted", quoteOk("dbo.ลูกค้า"), true);
+check("Thai table name accepted", quoteOk("dbo.\u0E25\u0E39\u0E01\u0E04\u0E49\u0E32"), true);
 check("accented table name accepted", quoteOk("Tablé"), true);
 check("empty part rejected", quoteOk("dbo..Orders"), false);
 
@@ -310,17 +310,17 @@ check("audit line is a single line of JSON", queryEntry?.query.includes("\n"), f
 console.log("\n=== J. Unicode identifiers cannot slip writes past the read-only guard ===");
 // Regression for a live bypass: the persistent-table detector used ASCII-only
 // identifier classes, so non-Latin table names were not seen as targets.
-check("SELECT INTO Thai table rejected", classify("SELECT 1 AS a INTO ตารางใหม่"), "rejected");
+check("SELECT INTO Thai table rejected", classify("SELECT 1 AS a INTO \u0E15\u0E32\u0E23\u0E32\u0E07\u0E43\u0E2B\u0E21\u0E48"), "rejected");
 check("UPDATE Thai table hidden after DECLARE rejected",
-  classify("DECLARE @x int; UPDATE ลูกค้า SET ชื่อ = N'x' WHERE รหัส = 1; SELECT 1"), "rejected");
-check("INSERT INTO Thai table rejected", classify("INSERT INTO ลูกค้า VALUES (1)"), "rejected");
+  classify("DECLARE @x int; UPDATE \u0E25\u0E39\u0E01\u0E04\u0E49\u0E32 SET \u0E0A\u0E37\u0E48\u0E2D = N'x' WHERE \u0E23\u0E2B\u0E31\u0E2A = 1; SELECT 1"), "rejected");
+check("INSERT INTO Thai table rejected", classify("INSERT INTO \u0E25\u0E39\u0E01\u0E04\u0E49\u0E32 VALUES (1)"), "rejected");
 check("DELETE FROM accented table rejected", classify("DECLARE @x int; DELETE FROM Tablé; SELECT 1"), "rejected");
 check("CREATE INDEX on bracketed name rejected",
   classify("CREATE TABLE #t (id int); CREATE INDEX [ix a] ON dbo.Orders (id); SELECT 1"), "rejected");
 check("CREATE INDEX on Thai table rejected",
-  classify("CREATE TABLE #t (id int); CREATE INDEX ix ON ลูกค้า (รหัส); SELECT 1"), "rejected");
-check("DROP TABLE Thai rejected", classify("CREATE TABLE #t (id int); DROP TABLE ลูกค้า"), "rejected");
-check("SELECT INTO Thai #temp still allowed", classify("SELECT 1 AS a INTO #ตาราง"), "read");
+  classify("CREATE TABLE #t (id int); CREATE INDEX ix ON \u0E25\u0E39\u0E01\u0E04\u0E49\u0E32 (\u0E23\u0E2B\u0E31\u0E2A); SELECT 1"), "rejected");
+check("DROP TABLE Thai rejected", classify("CREATE TABLE #t (id int); DROP TABLE \u0E25\u0E39\u0E01\u0E04\u0E49\u0E32"), "rejected");
+check("SELECT INTO Thai #temp still allowed", classify("SELECT 1 AS a INTO #\u0E15\u0E32\u0E23\u0E32\u0E07"), "read");
 check("CREATE INDEX on #temp still allowed",
   classify("CREATE TABLE #t (id int); CREATE INDEX ix ON #t (id); SELECT * FROM #t"), "read");
 

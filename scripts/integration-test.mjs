@@ -36,9 +36,9 @@ async function seed() {
     CREATE SCHEMA sales;`);
   await db.request().batch(`
     CREATE TABLE sales.Customers (CustomerId int PRIMARY KEY, Name nvarchar(100) NOT NULL, Ssn char(11) NULL, TenantId int NOT NULL);
-    CREATE TABLE dbo.[ลูกค้า] ([รหัส] int PRIMARY KEY, [ชื่อ] nvarchar(50));
+    CREATE TABLE dbo.[\u0E25\u0E39\u0E01\u0E04\u0E49\u0E32] ([\u0E23\u0E2B\u0E31\u0E2A] int PRIMARY KEY, [\u0E0A\u0E37\u0E48\u0E2D] nvarchar(50));
     INSERT sales.Customers VALUES (1, N'A', '111-11-1111', 1), (2, N'B', '222-22-2222', 2), (3, N'C', NULL, 1);
-    INSERT dbo.[ลูกค้า] VALUES (1, N'สมชาย');
+    INSERT dbo.[\u0E25\u0E39\u0E01\u0E04\u0E49\u0E32] VALUES (1, N'\u0E2A\u0E21\u0E0A\u0E32\u0E22');
     CREATE USER mcp_it FOR LOGIN mcp_it;
     ALTER ROLE db_datareader ADD MEMBER mcp_it;
     ALTER ROLE db_denydatawriter ADD MEMBER mcp_it;
@@ -108,10 +108,10 @@ const common = { MSSQL_SERVER: server, MSSQL_PORT: String(port), MSSQL_DATABASE:
   check("parameterized query", !r.isError && r.text.includes('"B"'), r.text);
   r = await call(rpc, "mssql_query", { query: "UPDATE sales.Customers SET Name = N'x'" });
   check("write refused in read-only mode", r.isError, r.text);
-  r = await call(rpc, "mssql_query", { query: "SELECT 1 AS a INTO ตารางใหม่" });
+  r = await call(rpc, "mssql_query", { query: "SELECT 1 AS a INTO \u0E15\u0E32\u0E23\u0E32\u0E07\u0E43\u0E2B\u0E21\u0E48" });
   check("Unicode SELECT INTO refused", r.isError, r.text);
-  r = await call(rpc, "mssql_sample_data", { tableName: "dbo.ลูกค้า" });
-  check("Unicode table name works", !r.isError && r.text.includes("สมชาย"), r.text);
+  r = await call(rpc, "mssql_sample_data", { tableName: "dbo.\u0E25\u0E39\u0E01\u0E04\u0E49\u0E32" });
+  check("Unicode table name works", !r.isError && r.text.includes("\u0E2A\u0E21\u0E0A\u0E32\u0E22"), r.text);
   r = await call(rpc, "mssql_explain", { query: "SELECT Name FROM sales.Customers WHERE CustomerId = @id", parameters: { id: 1 } });
   check("estimated plan with parameters", !r.isError && r.text.includes("Estimated execution plan"), r.text);
   r = await call(rpc, "mssql_explain", { query: "SELECT COUNT(*) FROM sales.Customers", mode: "actual" });
