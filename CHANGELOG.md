@@ -6,6 +6,38 @@ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] — 2026-12-13
+
+Dependency-refresh release. No source changes. Retested on the upgraded tree:
+security-validation 117/117, plus an MCP stdio smoke test (handshake, all 19
+tools listed, read-only guard rejects `DROP`, a failed connection returns a
+clean error and the server keeps serving).
+
+### Security
+
+- **Raised the `@modelcontextprotocol/sdk` floor to `^1.32.2`.** SDK versions
+  `<=1.31.0` carry published advisories (GHSA-22jm-h49p-29qw,
+  GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-f897-62hf-6gxq,
+  GHSA-6prh-2h8m-c8cw, GHSA-6qxp-vccf-f47h). The old `^1.0.0` range allowed
+  installing them; npm does not ship this package's lockfile, so the range in
+  `package.json` is what protects installs.
+- **Cleared 12 transitive advisories (2 critical, 6 high, 4 moderate)** pinned by
+  the previous lockfile: `cross-spawn`, `proxy-addr` (critical); `body-parser`,
+  `fast-uri`, `zod`, `@azure/msal-node` / `@azure/identity` (high); `hono`,
+  `@hono/node-server`, `ip-address`, `qs` (moderate). Most sit under the SDK's
+  HTTP transport, which this server does not use (stdio only), but they showed up
+  in scanners and in the CI `npm audit` gate. `npm audit` now reports 0
+  vulnerabilities.
+
+### Changed
+
+- `@modelcontextprotocol/sdk` 1.30.0 → 1.32.2
+- `mssql` 12.7.0 → 12.8.4 (`tedious` 20.4.4); floor raised to `^12.8.4`
+- Dev: `@types/mssql` 12.3.0 → 12.3.2, `@types/node` 26.2.0 → 26.6.12
+  (`typescript` 7.0.2 unchanged)
+- All transitive dependencies refreshed within their semver ranges. Node.js
+  22 remains the minimum; no upgraded package requires a newer Node.
+
 ## [2.0.3] — 2026-08-23
 
 Found by an end-to-end run of all 19 tools against a live SQL Server 2025
@@ -187,7 +219,9 @@ security-validation 117/117, live pentest 59/59, functional e2e 105/105.
 - Lock, blocking, and deadlock monitoring for SQL Server 2019/2022/2025
   (all editions incl. Express) with version/edition detection.
 
-[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.2...HEAD
+[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.4...HEAD
+[2.0.4]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.3...v2.0.4
+[2.0.3]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/PiyapatRag/mssql-mcp-server/releases/tag/v2.0.0

@@ -15,8 +15,9 @@ A secure, read-only Model Context Protocol (MCP) server for Microsoft SQL Server
 - **Node.js 22 or newer.** Raised from 18 in v2.0.2: `mssql` 12 depends on
   `tedious` 20, which requires Node 22.
 - SQL Server 2019 (15.x), 2022 (16.x), or 2025 (17.x) — all editions including
-  Express. Azure SQL Database works for the query/schema tools; see the
-  per-edition notes from `mssql_test_connection`.
+  Express — and Azure SQL Managed Instance. SQL Server 2016/2017 mostly work
+  but are best-effort. Azure SQL Database works for the query/schema tools; see
+  the per-edition notes from `mssql_test_connection`.
 
 ## Quick Start with npx
 
@@ -436,8 +437,8 @@ MIT License - Feel free to use and modify for your needs.
 
 ## Built With
 
-- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/sdk) - MCP SDK
-- [mssql](https://github.com/tediousjs/node-mssql) - SQL Server client for Node.js
+- [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/sdk) (1.32+) - MCP SDK
+- [mssql](https://github.com/tediousjs/node-mssql) (12.8+, on `tedious` 20) - SQL Server client for Node.js
 
 ## Support
 

@@ -1,6 +1,6 @@
 {
   "name": "@piyapat/mssql-mcp-server",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Secure, read-only MCP server for Microsoft SQL Server with performance monitoring",
   "main": "build/index.js",
   "bin": {
@@ -29,12 +29,12 @@
   "author": "PiyapatRag (https://github.com/PiyapatRag)",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "mssql": "^12.7.0"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "mssql": "^12.8.4"
   },
   "devDependencies": {
-    "@types/mssql": "^12.3.0",
-    "@types/node": "^26.2.0",
+    "@types/mssql": "^12.3.2",
+    "@types/node": "^26.6.12",
     "typescript": "^7.0.2"
   },
   "engines": {
