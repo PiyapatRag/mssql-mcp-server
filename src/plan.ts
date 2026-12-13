@@ -129,7 +129,11 @@ export function extractPlanReferences(xml: string): PlanReferences {
     if (!table) continue;
     const database = unbracket(attr(tag, "Database"));
     const schema = unbracket(attr(tag, "Schema"));
-    const isTemp = table.startsWith("#") || (database ?? "").toLowerCase() === "tempdb" || table.startsWith("@");
+    // Only SESSION-LOCAL objects are exempt from the access policy: #local temp
+    // tables and @table variables. A ##global temp table (visible to every
+    // session) or a permanent table created in tempdb is shared data and is
+    // checked like any other object.
+    const isTemp = (table.startsWith("#") && !table.startsWith("##")) || table.startsWith("@");
     const key = `${database}|${schema}|${table}`.toLowerCase();
     if (!seenObj.has(key)) {
       seenObj.add(key);

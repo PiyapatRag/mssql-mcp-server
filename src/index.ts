@@ -27,6 +27,7 @@ import {
   type WriteConfirmation,
   HELP_TEXT,
   loadSettings,
+  lookupRole,
   parseCli,
   redactSettings,
 } from "./config.js";
@@ -133,6 +134,8 @@ function connectionNames(): string[] {
 interface Identity {
   role: string | null;
   user: string | null;
+  /** Stable caller key (see HttpIdentity.principal); per-caller state is bound to it. */
+  principal?: string | null;
   claims?: Record<string, unknown>;
   /** Raw bearer token, kept only for Entra On-Behalf-Of exchange. */
   token?: string;
@@ -297,20 +300,28 @@ function poolKeyFor(connectionName: string, oboUser: string, sessionContext: Rec
   return `${connectionName}${oboUser ? `#obo:${oboUser}` : ""}${ctxPart}`;
 }
 
+/** The key per-caller state is bound to: the stable principal, else the display name. */
+function callerKeyOf(identity: Identity): string {
+  return identity.principal ?? identity.user ?? (identity.transport === "stdio" ? "local" : "anonymous");
+}
+
 function resolveProfile(connectionName: string, identity: Identity): Profile {
   const s = settings();
   const conn = (s.connections ?? {})[connectionName];
   if (!conn) {
     throw new Error(`Unknown connection '${connectionName}'. Available: ${connectionNames().join(", ")}.`);
   }
-  const role = identity.role ? (s.roles ?? {})[identity.role] : undefined;
+  const role = lookupRole(s, identity.role);
   if (identity.role && !role) throw new Error(`Unknown role '${identity.role}'.`);
   if (role?.connections && !role.connections.includes(connectionName)) {
     throw new Error(`Role '${identity.role}' may not use connection '${connectionName}'.`);
   }
-  const oboUser = conn.auth?.type === "entra-obo" ? identity.user ?? "anonymous" : "";
+  // On-Behalf-Of pools log in AS the caller, so they are keyed by the stable
+  // principal, never by a display name two callers could share.
+  const callerKey = callerKeyOf(identity);
+  const oboUser = conn.auth?.type === "entra-obo" ? callerKey : "";
   const hasClaims = /\$\{claim:/.test(JSON.stringify({ a: conn.sessionContext ?? {}, b: role?.sessionContext ?? {} }));
-  const cacheKey = `${connectionName}|${identity.role ?? ""}|${oboUser}|${hasClaims ? identity.user ?? "" : ""}`;
+  const cacheKey = `${connectionName}|${identity.role ?? ""}|${oboUser}|${hasClaims ? callerKey : ""}`;
   const cached = PROFILE_CACHE.get(cacheKey);
   if (cached && !hasClaims) return cached;
 
@@ -395,6 +406,7 @@ function auditLog(entry: Record<string, unknown>): void {
             ...(ctx.database ? { database: ctx.database } : {}),
             ...(ctx.identity.role ? { role: ctx.identity.role } : {}),
             ...(ctx.identity.user ? { user: ctx.identity.user } : {}),
+            ...(ctx.identity.principal ? { principal: ctx.identity.principal } : {}),
           }
         : {}),
     };
@@ -489,6 +501,20 @@ const ALLOWED_LEADING_KEYWORDS = ["SELECT", "WITH", "DECLARE", "EXEC", "EXECUTE"
 // temp result, then SELECT from it). SELECT / WITH / EXEC stay single-statement.
 const MULTI_STATEMENT_KEYWORDS = ["DECLARE", "INSERT", "CREATE"];
 
+// One part of a procedure name: a bracketed identifier (with ]] escapes) or a
+// regular identifier in any script.
+const PROC_NAME_PART = String.raw`(?:\[(?:[^\]]|\]\])+\]|[\p{L}\p{M}_#@$][\p{L}\p{M}\p{N}_#@$]*)`;
+
+// What may follow `EXEC <proc>`: a comma-separated parameter list and an
+// optional WITH RECOMPILE, on literal-blanked text (a literal reads as '').
+// Bare words other than NULL / DEFAULT are refused: callers can quote them.
+const EXEC_ARGUMENT_VALUE = String.raw`(?:N?\s*''|[-+]?\$?(?:\d+(?:\.\d*)?|\.\d+)(?:E[-+]?\d+)?|0x[0-9A-F]*|@[\p{L}\p{M}\p{N}_@#$]+|NULL|DEFAULT)`;
+const EXEC_ARGUMENT = String.raw`(?:@[\p{L}\p{M}\p{N}_@#$]+\s*=\s*)?${EXEC_ARGUMENT_VALUE}(?:\s+OUT(?:PUT)?)?`;
+const EXEC_ARGUMENTS_RE = new RegExp(
+  String.raw`^(?:\s+${EXEC_ARGUMENT}(?:\s*,\s*${EXEC_ARGUMENT})*)?(?:\s+WITH\s+RECOMPILE)?\s*;?\s*$`,
+  "iu"
+);
+
 // Optional whitelist of stored procedures the EXEC path may call, supplied via
 // the MSSQL_ALLOWED_PROCEDURES env var as a comma-separated list of
 // (optionally schema-qualified) names, e.g. "dbo.GetReport,dbo.GetCustomer".
@@ -523,30 +549,80 @@ const ALLOWED_PROCEDURES = new Set(
 // Scanning once means a token that opens a string/identifier consumes its own
 // closing delimiter before the scanner ever looks for a comment marker inside
 // it, so an embedded `--` or `;` in a literal can never smuggle anything.
-const SQL_TOKEN_RE = /--[^\n\r]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|\[[^\]]*\]/g;
-
+//
+// The scanner must agree with SQL Server's own tokenizer on where every
+// comment, literal and delimited identifier ENDS, or a quote character the
+// engine sees as data can open a fake "literal" in the analyzer that hides a
+// real statement. Two T-SQL rules a regex scanner got wrong:
+//   - block comments NEST: `/* /* */ ' */ UPDATE t SET a = 1 --'` is a comment
+//     up to the second `*/` for SQL Server, so the UPDATE runs;
+//   - `]]` inside a bracketed identifier is an escaped `]`: `[x]]'] , 1 UPDATE
+//     t SET a = 1 --'` is the identifier `x]'` followed by a real UPDATE.
+// An unterminated comment, literal or identifier runs to the end of the text.
 type SqlToken = { type: "comment" | "squote" | "dquote" | "bracket" | "text"; value: string };
 
 function scanSql(text: string): SqlToken[] {
   const tokens: SqlToken[] = [];
-  let lastIndex = 0;
-  SQL_TOKEN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = SQL_TOKEN_RE.exec(text)) !== null) {
-    if (m.index > lastIndex) tokens.push({ type: "text", value: text.slice(lastIndex, m.index) });
-    const raw = m[0];
-    const type: SqlToken["type"] =
-      raw.startsWith("--") || raw.startsWith("/*")
-        ? "comment"
-        : raw.startsWith("'")
-        ? "squote"
-        : raw.startsWith('"')
-        ? "dquote"
-        : "bracket";
-    tokens.push({ type, value: raw });
-    lastIndex = SQL_TOKEN_RE.lastIndex;
+  const n = text.length;
+  let i = 0;
+  let textStart = 0;
+  const push = (type: SqlToken["type"], start: number, end: number) => {
+    if (start > textStart) tokens.push({ type: "text", value: text.slice(textStart, start) });
+    tokens.push({ type, value: text.slice(start, end) });
+    textStart = end;
+  };
+  // Delimited token closed by `close`, where a doubled `close` is an escape.
+  const delimited = (start: number, close: string): number => {
+    let j = start + 1;
+    while (j < n) {
+      if (text[j] === close) {
+        if (text[j + 1] === close) {
+          j += 2;
+          continue;
+        }
+        return j + 1;
+      }
+      j++;
+    }
+    return n;
+  };
+  while (i < n) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (c === "-" && next === "-") {
+      let j = i + 2;
+      while (j < n && text[j] !== "\n" && text[j] !== "\r") j++;
+      push("comment", i, j);
+      i = j;
+    } else if (c === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < n && depth > 0) {
+        if (text[j] === "/" && text[j + 1] === "*") {
+          depth++;
+          j += 2;
+        } else if (text[j] === "*" && text[j + 1] === "/") {
+          depth--;
+          j += 2;
+        } else j++;
+      }
+      push("comment", i, j);
+      i = j;
+    } else if (c === "'") {
+      const j = delimited(i, "'");
+      push("squote", i, j);
+      i = j;
+    } else if (c === '"') {
+      const j = delimited(i, '"');
+      push("dquote", i, j);
+      i = j;
+    } else if (c === "[") {
+      const j = delimited(i, "]");
+      push("bracket", i, j);
+      i = j;
+    } else i++;
   }
-  if (lastIndex < text.length) tokens.push({ type: "text", value: text.slice(lastIndex) });
+  if (textStart < n) tokens.push({ type: "text", value: text.slice(textStart) });
   return tokens;
 }
 
@@ -561,11 +637,28 @@ function scanSql(text: string): SqlToken[] {
 // the analyzer sees the same token boundaries the engine does — and only inside
 // plain text, never inside string literals or quoted/bracketed identifiers,
 // where such a code point could be legitimate data or part of a name.
+//
+// C0 control characters (U+0000\u2013U+001F) and DEL are included: SQL Server treats
+// them as whitespace between tokens, but JavaScript's \s matches only tab, LF,
+// VT, FF and CR among them, so `DROP\u0001DATABASE` or `SELECT 1 AS a
+// INTO\u0001T` reached every pattern as a single token.
+//
+// The analysis copy is also NFKC-normalized. Under the default width-insensitive
+// collations SQL Server resolves a full-width identifier such as
+// `[\uFF58\uFF50\uFF3F\uFF43\uFF4D\uFF44\uFF53\uFF48\uFF45\uFF4C\uFF4C]` to the same object as its ASCII form, so the
+// blocklist must compare the ASCII form.
 const INVISIBLE_SEPARATORS =
-  /[\u0085\u00A0\u180E\u1680\u2000-\u200D\u2028\u2029\u202F\u205F\u2060\u3000\uFEFF]/g;
+  /[\u0000-\u0008\u000E-\u001F\u007F\u0085\u00A0\u180E\u1680\u2000-\u200D\u2028\u2029\u202F\u205F\u2060\u3000\uFEFF]/g;
 
 function neutralizeSeparators(text: string): string {
   return text.replace(INVISIBLE_SEPARATORS, " ");
+}
+
+// Plain text for keyword/target analysis: separators neutralized and
+// NFKC-folded. Delimiters that NFKC produces from full-width forms (［ ］ ＂ ＇)
+// are not delimiters to SQL Server, so they must not become ones here.
+function analysisText(text: string): string {
+  return neutralizeSeparators(text.normalize("NFKC")).replace(/[[\]'"]/g, " ");
 }
 
 // Comments removed, everything else left verbatim (quotes included) — needed
@@ -590,11 +683,26 @@ function sanitizeForAnalysis(query: string): string {
     .map((t) => {
       if (t.type === "comment") return " ";
       if (t.type === "squote") return " '' ";
-      if (t.type === "dquote") return `[${t.value.slice(1, -1).replace(/""/g, '"')}]`;
-      if (t.type === "text") return neutralizeSeparators(t.value); // collapse invisible separators
-      return t.value; // bracketed identifier — preserved verbatim
+      if (t.type === "dquote") return `[${unescapeDelimited(t.value, '"').normalize("NFKC").replace(/]/g, "]]")}]`;
+      if (t.type === "text") return analysisText(t.value); // collapse invisible separators, fold widths
+      // Bracketed identifier — preserved, width-folded and re-escaped so a
+      // folded ］ cannot close the identifier early.
+      return `[${unescapeDelimited(t.value, "]").normalize("NFKC").replace(/]/g, "]]")}]`;
     })
     .join("");
+}
+
+/** Content of a delimited token without its delimiters, doubled closers unescaped. */
+function unescapeDelimited(raw: string, close: string): string {
+  const inner = raw.endsWith(close) && raw.length >= 2 ? raw.slice(1, -1) : raw.slice(1);
+  return inner.split(close + close).join(close);
+}
+
+// The same analysis text with every bracketed identifier replaced by a neutral
+// placeholder, for keyword scans: a column named [Drop] or "Commit" must not
+// look like a statement.
+function sanitizeForKeywordScan(query: string): string {
+  return sanitizeForAnalysis(query).replace(/\[(?:[^\]]|\]\])*\]?/g, "[x]");
 }
 
 // Result of classifying a query's entry point.
@@ -608,10 +716,111 @@ type QueryClassification =
 // persistent data, so they are allowed. GLOBAL ##temp tables are visible to
 // every session on the server and are therefore treated as persistent
 // (##global is NEVER allowed as a write target).
+//
+// A BRACKETED name starting with @ — `[@evil]` — is an ordinary identifier,
+// not a table variable: `SELECT 1 AS a INTO [@evil]` creates a persistent
+// table. Only an unbracketed @name is a variable. (A bracketed #name is still
+// a temporary table.)
 function isTemporaryTarget(name: string): boolean {
-  const n = name.trim().replace(/^\[/, "");
-  if (n.startsWith("@")) return true;
+  const t = name.trim();
+  if (t.startsWith("@")) return true;
+  const n = t.replace(/^\[/, "");
   return n.startsWith("#") && !n.startsWith("##");
+}
+
+/** Lower-cased name without brackets, for comparing a target with aliases and CTE names. */
+function bareName(name: string): string {
+  return name.trim().replace(/^\[|\]$/g, "").replace(/\]\]/g, "]").toLowerCase();
+}
+
+// Words that may legitimately precede a table name. Any other identifier (or
+// AS, or a closing parenthesis) right before a name makes that name an ALIAS.
+const KEYWORDS_BEFORE_TABLE = new Set([
+  "FROM", "JOIN", "UPDATE", "DELETE", "INTO", "TABLE", "APPLY", "INSERT", "EXISTS", "ON", "AND", "OR", "WHERE",
+  "SELECT", "BY", "SET", "VALUES", "OUTPUT", "IN", "NOT", "THEN", "ELSE", "WHEN", "RETURN", "BEGIN", "END", "IF",
+  "WHILE", "TOP", "DISTINCT", "IS", "LIKE", "BETWEEN", "CASE", "UNION", "ALL", "ANY", "SOME", "EXCEPT", "INTERSECT",
+  "DECLARE", "TRUNCATE", "DROP", "ALTER", "CREATE", "USING", "WITH", "CROSS", "OUTER", "INNER", "LEFT", "RIGHT", "FULL",
+]);
+
+// Is `name` (a temp-looking UPDATE/DELETE target) actually an alias or a CTE
+// defined in this batch? `UPDATE [@a] SET ... FROM dbo.Users AS [@a]` and
+// `WITH #c AS (SELECT * FROM dbo.Users) DELETE FROM #c` write the BASE table.
+function isAliasOrCte(normalized: string, name: string): boolean {
+  const want = bareName(name);
+  const tokenRe = /\[(?:[^\]]|\]\])*\]|[@#]{0,2}[\p{L}\p{M}\p{N}_$]+|[().,;=]/gu;
+  const tokens: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(normalized)) !== null) tokens.push(m[0]);
+  for (let i = 0; i < tokens.length; i++) {
+    if (bareName(tokens[i]) !== want) continue;
+    const prev = i > 0 ? tokens[i - 1] : "";
+    // CTE definition: WITH name [(cols)] AS (   or   , name [(cols)] AS (
+    let j = i + 1;
+    if (tokens[j] === "(") {
+      while (j < tokens.length && tokens[j] !== ")") j++;
+      j++;
+    }
+    if (tokens[j]?.toUpperCase() === "AS" && tokens[j + 1] === "(" && (prev.toUpperCase() === "WITH" || prev === ",")) return true;
+    if (prev.toUpperCase() === "AS" || prev === ")") return true;
+    // `dbo.Users #a`: a table name followed by the target is an alias. (A
+    // qualified `dbo.#a` has "." as prev, so it never reaches this test.)
+    if (prev && /^[\p{L}\p{N}_$#@\[]/u.test(prev) && !KEYWORDS_BEFORE_TABLE.has(prev.toUpperCase()) && !prev.startsWith("@")) return true;
+  }
+  return false;
+}
+
+// Statements that never belong in a read-only batch. Scanned on text where
+// bracketed/quoted identifiers are neutralized, so a column named [Drop] does
+// not match. T-SQL needs no ';' between statements, so `SELECT 1 DROP VIEW v`
+// is two statements and must be caught here.
+const READ_ONLY_FORBIDDEN: Array<{ re: RegExp; label: string; sessionScoped?: boolean }> = [
+  { re: /(?<![\w@#$])DROP(?![\w$])(?!\s+TABLE(?![\w$]))/i, label: "DROP" },
+  { re: /(?<![\w@#$])ALTER(?![\w$])(?!\s+TABLE(?![\w$]))/i, label: "ALTER" },
+  {
+    re: /(?<![\w@#$])CREATE(?![\w$])(?!\s+(?:TABLE|(?:UNIQUE\s+)?(?:(?:NON)?CLUSTERED\s+)?(?:COLUMNSTORE\s+)?INDEX|(?:PRIMARY\s+)?XML\s+INDEX|SPATIAL\s+INDEX)(?![\w$]))/i,
+    label: "CREATE",
+  },
+  { re: /(?<![\w@#$])TRUNCATE(?![\w$])(?!\s+TABLE(?![\w$]))/i, label: "TRUNCATE" },
+  // USE <db> switches the pooled connection's database. OPTION (USE HINT(...))
+  // and OPTION (USE PLAN ...) are query hints, not the statement.
+  { re: /(?<![\w@#$])USE(?![\w$])(?!\s+(?:HINT|PLAN)(?![\w$]))/i, label: "USE" },
+  { re: /(?<![\w@#$])(?:CHECKPOINT|REVERT|SETUSER|WRITETEXT|UPDATETEXT|SHUTDOWN)(?![\w$])/i, label: "session / text-pointer statement" },
+  { re: /(?<![\w@#$])(?:COMMIT|ROLLBACK|SAVE)(?![\w$])/i, label: "transaction control", sessionScoped: true },
+  { re: /(?<![\w@#$])BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?(?![\w$])/i, label: "BEGIN TRANSACTION", sessionScoped: true },
+  { re: /(?<![\w@#$])BEGIN\s+(?:DIALOG|CONVERSATION)(?![\w$])/i, label: "Service Broker statement" },
+  { re: /(?<![\w@#$])(?:END|MOVE)\s+CONVERSATION(?![\w$])/i, label: "Service Broker statement" },
+  { re: /(?<![\w@#$])GET\s+CONVERSATION(?![\w$])/i, label: "Service Broker statement" },
+  { re: /(?<![\w@#$])SEND\s+ON(?![\w$])/i, label: "Service Broker SEND" },
+  { re: /(?<![\w@#$.])RECEIVE\s+(?:TOP\s*\(|\*|CONVERSATION_|MESSAGE_|STATUS(?![\w$])|QUEUING_ORDER|SERVICE_|VALIDATION(?![\w$]))/i, label: "Service Broker RECEIVE" },
+  { re: /(?<![\w@#$])(?:ENABLE|DISABLE)\s+TRIGGER(?![\w$])/i, label: "ENABLE/DISABLE TRIGGER" },
+  { re: /(?<![\w@#$])NEXT\s+VALUE\s+FOR(?![\w$])/i, label: "NEXT VALUE FOR (consumes a sequence value)" },
+  // SET <session option>: SET QUOTED_IDENTIFIER OFF, SET ROWCOUNT 1, SET
+  // LANGUAGE x, ... changes the pooled connection for every later caller (and
+  // can make the access-policy check compile the next statement differently
+  // from how it runs). UPDATE's `SET col = ...` / `SET t.col = ...` /
+  // `SET col.WRITE(...)` and variable assignment `SET @x = ...` are excluded.
+  {
+    // SET NOCOUNT ON|OFF is allowed: it only changes the "rows affected"
+    // messages. The identifier is matched in full (no backtracking into
+    // `SET ab|c = 1`) before the "not an assignment" lookahead.
+    re: /(?<![\w@#$])SET\s+(?!@)(?!NOCOUNT\s+(?:ON|OFF)(?![\w$]))(?:\[x\]|[\p{L}_][\p{L}\p{N}_$#@]*(?![\p{L}\p{N}_$#@]))(?!\s*(?:[-+*/%&|^]?=|\.))/iu,
+    label: "SET <session option>",
+    sessionScoped: true,
+  },
+];
+
+/**
+ * The first statement that is never read-only, or null. With batch: false (a
+ * procedure body) the session-scoped entries are skipped: SET options and
+ * transactions inside a procedure revert or must balance when it returns.
+ */
+function findReadOnlyForbidden(sqlText: string, opts: { batch?: boolean } = {}): string | null {
+  const clean = sanitizeForKeywordScan(sqlText).replace(/\s+/g, " ");
+  for (const { re, label, sessionScoped } of READ_ONLY_FORBIDDEN) {
+    if (sessionScoped && opts.batch === false) continue;
+    if (re.test(clean)) return label;
+  }
+  return null;
 }
 
 // Static analyzer: does this SQL text contain a write to a PERSISTENT table?
@@ -626,8 +835,14 @@ function isTemporaryTarget(name: string): boolean {
 // string) and nested EXEC cannot be statically resolved, so their presence is
 // treated as a potential persistent write and rejected. The DB-level
 // db_denydatawriter grant is the backstop for anything this misses.
-function writesToPersistentTable(sqlText: string): boolean {
+function writesToPersistentTable(sqlText: string, opts: { batch?: boolean } = { batch: true }): boolean {
   const normalized = sanitizeForAnalysis(sqlText).replace(/\s+/g, " ");
+
+  // Statements with no single write target (DROP VIEW, CREATE DATABASE, USE,
+  // BEGIN TRAN, SET QUOTED_IDENTIFIER OFF, ...). Session-state statements are
+  // checked for caller batches only: inside a procedure body, SET options and
+  // the like are scoped to the procedure and revert when it returns.
+  if (findReadOnlyForbidden(sqlText, { batch: opts.batch !== false })) return true;
 
   // Unconditional red flags: statements that either cannot be statically
   // resolved (any EXEC / dynamic SQL — this also closes the hole where a
@@ -657,39 +872,46 @@ function writesToPersistentTable(sqlText: string): boolean {
   // signs are combining marks, not letters.
   const T = String.raw`(\[?[@#]{0,2}[\p{L}\p{M}\p{N}_$.\[\]]+)`;
   const KW = String.raw`(?<![A-Z0-9_])`;
-  const targetedWrites = [
+  // Separator between a keyword and what follows. SQL Server needs no space
+  // before a delimited identifier: `UPDATE[dbo].[Users]`, `INTO[NewTable]`
+  // and `INTO"NewTable"` (normalized to brackets above) are valid T-SQL.
+  const S = String.raw`(?:\s+|(?=\[))`;
+  const targetedWrites: Array<{ re: RegExp; aliasable: boolean }> = [
     // INSERT INTO <target> / INSERT <target>
-    new RegExp(String.raw`${KW}INSERT\s+(?:INTO\s+)?${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}INSERT${S}(?:INTO${S})?${T}`, "giu"), aliasable: true },
     // UPDATE <target>
-    new RegExp(String.raw`${KW}UPDATE\s+${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}UPDATE${S}${T}`, "giu"), aliasable: true },
     // DELETE FROM <target>  /  DELETE <target>
-    new RegExp(String.raw`${KW}DELETE\s+(?:FROM\s+)?${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}DELETE${S}(?:FROM${S})?${T}`, "giu"), aliasable: true },
     // SELECT ... INTO <target>  (the INTO target is what gets created/written)
-    new RegExp(String.raw`${KW}INTO\s+${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}INTO${S}${T}`, "giu"), aliasable: true },
     // CREATE TABLE <target>  (allowed only for #local temp tables)
-    new RegExp(String.raw`${KW}CREATE\s+TABLE\s+${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}CREATE${S}TABLE${S}${T}`, "giu"), aliasable: false },
     // CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED|COLUMNSTORE|XML|SPATIAL…] INDEX <name> ON <target>
     // The index name may be bracketed with spaces or be non-ASCII, so match
     // lazily up to the first ON rather than trying to parse the name.
-    new RegExp(String.raw`${KW}CREATE\s+[^;]*?INDEX\s+(?:\[[^\]]*\]|\S+)\s+ON\s+${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}CREATE${S}[^;]*?INDEX${S}(?:\[(?:[^\]]|\]\])*\]|\S+?)${S}ON${S}${T}`, "giu"), aliasable: false },
     // TRUNCATE TABLE <target> / ALTER TABLE <target>
-    new RegExp(String.raw`${KW}TRUNCATE\s+TABLE\s+${T}`, "giu"),
-    new RegExp(String.raw`${KW}ALTER\s+TABLE\s+${T}`, "giu"),
+    { re: new RegExp(String.raw`${KW}TRUNCATE${S}TABLE${S}${T}`, "giu"), aliasable: false },
+    { re: new RegExp(String.raw`${KW}ALTER${S}TABLE${S}${T}`, "giu"), aliasable: false },
   ];
 
-  for (const re of targetedWrites) {
+  for (const { re, aliasable } of targetedWrites) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(normalized)) !== null) {
       if (!isTemporaryTarget(m[1])) {
         return true; // a write whose target is NOT a local temp/var => persistent
       }
+      // A temp-looking target that is really an alias or a CTE writes the
+      // base table behind it.
+      if (aliasable && isAliasOrCte(normalized, m[1])) return true;
     }
   }
 
   // DROP TABLE accepts a comma-separated list — every name must be temporary.
   const N = String.raw`\[?[@#]{0,2}[\p{L}\p{M}\p{N}_$.\[\]]+`;
   const dropRe = new RegExp(
-    String.raw`${KW}DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:${N}\]?\s*,\s*)*${N})`,
+    String.raw`${KW}DROP${S}TABLE${S}(?:IF\s+EXISTS${S})?((?:${N}\]?\s*,\s*)*${N})`,
     "giu"
   );
   let dm: RegExpExecArray | null;
@@ -723,6 +945,12 @@ const DANGEROUS_STATEMENT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   // mean anything in write mode.
   { re: /(?<![A-Z0-9_])SP_EXECUTESQL(?![A-Z0-9_])/i, label: "sp_executesql (dynamic SQL)" },
   { re: /(?<![A-Z0-9_])EXEC(?:UTE)?\s*\(/i, label: "EXEC(<string>) dynamic SQL" },
+  // EXEC @var where @var holds a PROCEDURE NAME: `DECLARE @p sysname =
+  // N'xp_cmdshell'; EXEC @p N'whoami'` — the name never appears as text. The
+  // return-code form `EXEC @rc = dbo.Proc` is still allowed.
+  // (The name is matched in full before the lookahead, so `@rc =` cannot
+  // backtrack to `@r` + "not followed by =".)
+  { re: /(?<![A-Z0-9_])EXEC(?:UTE)?\s+(?:@[\p{L}\p{M}\p{N}_@#$]+\s*=\s*)?@[\p{L}\p{M}\p{N}_@#$]+(?![\p{L}\p{M}\p{N}_@#$])(?!\s*=)/iu, label: "EXEC @variable (procedure name held in a variable)" },
 
   // --- OS / filesystem / command execution ----------------------------------
   { re: /(?<![A-Z0-9_])XP_CMDSHELL(?![A-Z0-9_])/i, label: "xp_cmdshell" },
@@ -773,6 +1001,20 @@ const DANGEROUS_STATEMENT_PATTERNS: Array<{ re: RegExp; label: string }> = [
   // --- remote / linked-server access ----------------------------------------
   { re: /(?<![A-Z0-9_])(?:OPENROWSET|OPENDATASOURCE|OPENQUERY)(?![A-Z0-9_])/i, label: "ad-hoc / linked-server access (OPENROWSET/OPENDATASOURCE/OPENQUERY)" },
   { re: /(?<![A-Z0-9_])SP_(?:ADD|DROP)LINKEDSERVER(?![A-Z0-9_])/i, label: "linked server change (sp_addlinkedserver)" },
+  { re: /(?<![A-Z0-9_])SP_(?:(?:ADD|DROP)(?:LINKEDSRVLOGIN|REMOTELOGIN|SERVER)|SERVEROPTION)(?![A-Z0-9_])/i, label: "linked / remote server change" },
+
+  // --- legacy security procedures, external code, jobs, mail ---------------
+  // Write mode with an empty procedure allow-list lets any procedure run, so
+  // the system procedures that do what the statement patterns above block
+  // must be blocked by name too.
+  {
+    re: /(?<![A-Z0-9_])SP_(?:ADDLOGIN|DROPLOGIN|PASSWORD|GRANTLOGIN|REVOKELOGIN|DENYLOGIN|ADDUSER|DROPUSER|GRANTDBACCESS|REVOKEDBACCESS|CHANGEDBOWNER|CHANGE_USERS_LOGIN|DEFAULTDB|SETAPPROLE|ADDAPPROLE|ADDROLE|DROPROLE|ADDALIAS)(?![A-Z0-9_])/i,
+    label: "security principal change (legacy system procedure)",
+  },
+  { re: /(?<![A-Z0-9_])(?:SP_(?:ADD|DROP)EXTENDEDPROC|SP_EXECUTE_EXTERNAL_SCRIPT|XP_SERVICECONTROL|SP_PROCOPTION|SP_ADDUMPDEVICE|SP_(?:ATTACH|DETACH)_(?:SINGLE_FILE_)?DB|XP_INSTANCE_REG[A-Z]+)(?![A-Z0-9_])/i, label: "server code / startup / device change" },
+  { re: /(?<![A-Z0-9_])SP_(?:ADD|UPDATE|START|DELETE)_JOB(?:STEP|SCHEDULE|SERVER)?(?![A-Z0-9_])/i, label: "SQL Agent job change (sp_add_job / sp_start_job / ...)" },
+  { re: /(?<![A-Z0-9_])(?:SP_SEND_DBMAIL|XP_SENDMAIL|XP_STARTMAIL)(?![A-Z0-9_])/i, label: "sending mail (sp_send_dbmail)" },
+  { re: /(?<![A-Z0-9_])SP_TRACE_(?:CREATE|SETEVENT|SETSTATUS|SETFILTER)(?![A-Z0-9_])/i, label: "server trace to file (sp_trace_create)" },
 ];
 
 // Returns the label of the first dangerous statement found, or null.
@@ -817,23 +1059,47 @@ function classifyQuery(query: string): QueryClassification {
     return { kind: "rejected", reason: "multiple statements (';') are not allowed" };
   }
 
+  // T-SQL needs no ';' between statements, so the ';' check above does not
+  // stop `SELECT 1 DROP VIEW v`. Statements that are never read-only are
+  // refused wherever they appear (the EXEC branch checks its own tail).
+  if (firstKeyword !== "EXEC" && firstKeyword !== "EXECUTE") {
+    const forbidden = findReadOnlyForbidden(query);
+    if (forbidden) return { kind: "rejected", reason: `the batch contains a ${forbidden} statement` };
+  }
+
   if (firstKeyword === "EXEC" || firstKeyword === "EXECUTE") {
     // EXEC [@rc =] <proc> [params]. Capture the procedure name (first token
     // after EXEC that is not an assignment to a return-code variable).
     const rest = leading.replace(/^EXEC(?:UTE)?\s+/i, "");
     // Drop a leading "@var =" return-code capture if present.
-    const afterReturnCode = rest.replace(/^@[A-Za-z0-9_]+\s*=\s*/, "");
+    const afterReturnCode = rest.replace(/^@[\p{L}\p{M}\p{N}_@#$]+\s*=\s*/u, "");
     // Reject EXEC on a string/variable (dynamic SQL).
     if (/^[(@'"]/.test(afterReturnCode)) {
       return { kind: "rejected", reason: "dynamic EXEC (string/variable) is not allowed" };
     }
-    const procMatch = afterReturnCode.match(/^(\[?[A-Za-z0-9_]+\]?(?:\.\[?[A-Za-z0-9_]+\]?){0,2})/);
+    // The name must be parsed in full: an ASCII-only pattern stopped at the É
+    // of `dbo.GetReportÉ`, so the allow-list and definition check ran on
+    // dbo.GetReport while the engine executed dbo.GetReportÉ.
+    const procMatch = new RegExp(String.raw`^(${PROC_NAME_PART}(?:\.${PROC_NAME_PART}){0,2})(?=[\s;]|$)`, "u").exec(afterReturnCode);
     if (!procMatch) {
       return { kind: "rejected", reason: "could not parse stored-procedure name after EXEC" };
     }
     // sp_executesql is dynamic SQL by another name — never allow it.
     if (normalizeProcName(procMatch[1]).endsWith("SP_EXECUTESQL")) {
       return { kind: "rejected", reason: "sp_executesql (dynamic SQL) is not allowed" };
+    }
+    // Everything after the name must be a parameter list. T-SQL needs no ';'
+    // between statements, so `EXEC dbo.Allowed UPDATE dbo.Users SET ...` is an
+    // allow-listed call FOLLOWED BY an UPDATE that was never inspected.
+    // Checked on the literal-blanked text (literals become '').
+    const sanitizedLeading = noLiterals.replace(/^[\s(]+/, "");
+    const sanitizedAfterCall = sanitizedLeading.replace(/^EXEC(?:UTE)?\s+/i, "").replace(/^@[\p{L}\p{M}\p{N}_@#$]+\s*=\s*/u, "");
+    const sanitizedName = new RegExp(String.raw`^${PROC_NAME_PART}(?:\.${PROC_NAME_PART}){0,2}(?=[\s;]|$)`, "u").exec(sanitizedAfterCall);
+    if (!sanitizedName || !EXEC_ARGUMENTS_RE.test(sanitizedAfterCall.slice(sanitizedName[0].length))) {
+      return {
+        kind: "rejected",
+        reason: "EXEC may only be followed by its parameters (literals, numbers, variables, NULL or DEFAULT); a second statement after EXEC is not allowed",
+      };
     }
     return { kind: "exec", procName: procMatch[1] };
   }
@@ -1206,12 +1472,23 @@ function sqlLiteral(v: string | number | boolean): string {
   return `N'${v.replace(/'/g, "''")}'`;
 }
 
+// After setting each key the prefix checks that the value actually took. A
+// failing sp_set_session_context (for example a key an earlier statement on
+// this pooled connection marked @read_only = 1) is a statement-level error,
+// so without the check the batch would carry on and the caller's statement
+// would run with the PREVIOUS caller's tenant values. THROW aborts the batch.
 function sessionContextPrefix(values: Record<string, string | number | boolean> | null): string {
   if (!values) return "";
   return Object.entries(values)
     .map(([k, v]) => {
       if (k.length === 0 || k.length > 128) throw new Error(`Session context key '${k}' must be 1–128 characters.`);
-      return `EXEC sys.sp_set_session_context @key = N'${k.replace(/'/g, "''")}', @value = ${sqlLiteral(v)};\n`;
+      const key = `N'${k.replace(/'/g, "''")}'`;
+      const lit = sqlLiteral(v);
+      return (
+        `EXEC sys.sp_set_session_context @key = ${key}, @value = ${lit};\n` +
+        `IF ISNULL(CAST(SESSION_CONTEXT(${key}) AS nvarchar(4000)), N'') <> ISNULL(CAST(${lit} AS nvarchar(4000)), N'') ` +
+        `BEGIN THROW 50001, N'Session context could not be set on this connection; the statement was not run.', 1; END;\n`
+      );
     })
     .join("");
 }
@@ -1899,7 +2176,7 @@ async function assertExecProcIsReadOnly(procName: string): Promise<void> {
   // rejected by the EXEC red flag, which is the conservative choice here.)
   const body = definition.replace(/^[\s\S]*?CREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\s+/i, "");
 
-  if (writesToPersistentTable(body)) {
+  if (writesToPersistentTable(body, { batch: false })) {
     throw new Error(
       `Stored procedure '${procName}' writes to a persistent table or global ##temp (or uses dynamic SQL / nested EXEC / DBCC) and cannot be executed by this read-only server.`
     );
@@ -2140,7 +2417,16 @@ async function guardStatement(query: string, params: BoundParam[], opts: { skipP
     }
   }
 
-  if ((profile.policy || profile.allowedDatabases) && !opts.skipPolicy) await enforcePolicy(query, params);
+  if ((profile.policy || profile.allowedDatabases) && !opts.skipPolicy) {
+    // Refused before anything is compiled: even compiling under SHOWPLAN_XML
+    // executes SET statements, so `SET QUOTED_IDENTIFIER OFF` would change the
+    // diag connection that verifies the next caller's statement.
+    const sessionChange = findReadOnlyForbidden(query);
+    if (sessionChange === "SET <session option>" || sessionChange === "USE") {
+      rejectStatement("policy", `Access policy: ${sessionChange} statements are not allowed on a connection with an access policy or database allow-list; they change how later statements are verified.`, query);
+    }
+    await enforcePolicy(query, params);
+  }
   return { isRead: isRead || (profile.readOnly && classification.kind === "exec"), classification };
 }
 
@@ -2156,6 +2442,13 @@ async function guardStatement(query: string, params: BoundParam[], opts: { skipP
 // discarded rather than reused.
 // ---------------------------------------------------------------------------
 const SHOWPLAN_COLUMN = "Microsoft SQL Server 2005 XML Showplan";
+
+// tedious' defaults for a new connection (NOEXEC / PARSEONLY / FMTONLY first,
+// since while they are ON later statements would not run).
+const DIAG_SESSION_RESET =
+  "SET NOEXEC OFF; SET PARSEONLY OFF; SET FMTONLY OFF; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; " +
+  "SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON; " +
+  "SET NUMERIC_ROUNDABORT OFF; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0;";
 
 interface CapturedPlan {
   plans: string[];
@@ -2244,6 +2537,10 @@ async function capturePlan(query: string, params: BoundParam[], mode: "estimated
   };
   ctx.signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    // Start every capture from the driver's default session options, whatever
+    // an earlier statement on this pooled connection left behind: the plan
+    // must be compiled the way the main pool will run the statement.
+    await tx.request().batch(DIAG_SESSION_RESET);
     await tx.request().batch(`SET ${setting} ON`);
     // Second, nested level: a COMMIT the checks above missed (e.g. in a
     // trigger) only decrements @@TRANCOUNT instead of committing.
@@ -2326,8 +2623,13 @@ function isSystemObject(db: string | null, schema: string | null): boolean {
 // Statement types that run without a query plan and touch no table, so the
 // plan has nothing to verify for them. EXECUTE PROC is listed because the
 // procedure's own statements appear (and are checked) right after it.
+//
+// "SET ON/OFF" is deliberately NOT here: a session option such as
+// QUOTED_IDENTIFIER OFF changes how the NEXT statement parses (`"Ssn"` becomes
+// a string on one connection and a column on another), so the plan checked on
+// the diag connection could differ from what runs on the main one.
 const POLICY_NO_PLAN_OK = new Set([
-  "ASSIGN", "SET ON/OFF", "COND", "PRINT", "BEGIN TRY", "END TRY", "BEGIN CATCH", "END CATCH",
+  "ASSIGN", "COND", "PRINT", "BEGIN TRY", "END TRY", "BEGIN CATCH", "END CATCH",
   "RETURN NONE", "RETURN", "SELECT WITHOUT QUERY", "EXECUTE PROC", "GOTO", "LABEL", "WAITFOR", "BREAK", "CONTINUE",
 ]);
 
@@ -2372,7 +2674,7 @@ function checkReferencesAgainstPolicy(refs: PlanReferences, policy: CompiledPoli
     }
   }
   for (const c of refs.columns) {
-    if (c.table.startsWith("#") || c.table.startsWith("@")) continue;
+    if ((c.table.startsWith("#") && !c.table.startsWith("##")) || c.table.startsWith("@")) continue;
     for (const d of policy.denyColumns) {
       if (patternMatches(d, c.database, c.schema, c.table, c.column) && (d.column === null || d.column === c.column.toLowerCase())) {
         return `column ${[c.schema, c.table, c.column].filter(Boolean).join(".")} is denied by policy (${d.source}); if the query uses SELECT *, list the columns you need explicitly`;
@@ -2399,7 +2701,9 @@ function checkDatabaseFence(refs: PlanReferences, allowed: string[]): string | n
   for (const o of refs.objects) {
     if (o.isTemp || o.database === null) continue;
     const db = o.database.toLowerCase();
-    if (db === "mssqlsystemresource" || db === "tempdb" || ok.has(db)) continue;
+    // Local #temp tables and @table variables are skipped above (isTemp);
+    // anything else in tempdb (##global, permanent tempdb tables) is shared.
+    if (db === "mssqlsystemresource" || ok.has(db)) continue;
     return `database '${o.database}' is not in this connection's allowed databases (${allowed.join(", ")})`;
   }
   return null;
@@ -2599,8 +2903,20 @@ function statementDigest(query: string, params: BoundParam[]): string {
   const ctx = currentCtx();
   return crypto
     .createHash("sha256")
-    .update(JSON.stringify([ctx.profile.poolKey, ctx.database, ctx.identity.user, query, params.map((p) => [p.name, p.type, String(p.value)])]))
+    .update(JSON.stringify([ctx.profile.poolKey, ctx.database, callerKeyOf(ctx.identity), query, params.map((p) => [p.name, p.type, p.output, digestValue(p.value)])]))
     .digest("hex");
+}
+
+// Type-tagged so that null / "null", 1 / "1", true / "true" and different
+// binary values never produce the same digest (String() conflated them, so a
+// token issued for one value executed the statement with another).
+function digestValue(v: unknown): unknown {
+  if (v === null || v === undefined) return ["null"];
+  if (Buffer.isBuffer(v)) return ["bin", v.toString("hex")];
+  if (v instanceof Date) return ["date", Number.isNaN(v.getTime()) ? "invalid" : v.toISOString()];
+  if (typeof v === "bigint") return ["bigint", v.toString()];
+  if (typeof v === "object") return ["json", JSON.stringify(v)];
+  return [typeof v, v];
 }
 
 interface WritePreview {
@@ -2682,7 +2998,9 @@ async function confirmWrite(query: string, params: BoundParam[], args: { confirm
   }
 
   const preview = await buildWritePreview(query, params, args.dryRun === true);
-  const elicitable = mode === "elicit" && ctx.server && ctx.server.getClientCapabilities()?.elicitation;
+  // A dry run never executes, so it is never offered for approval: it returns
+  // the preview (and a token for a later, real call) instead.
+  const elicitable = mode === "elicit" && args.dryRun !== true && ctx.server && ctx.server.getClientCapabilities()?.elicitation;
   if (elicitable && ctx.server) {
     const summary = formatPreview(query, preview, null);
     const answer = await ctx.server.elicitInput({
@@ -2720,7 +3038,12 @@ async function handleMssqlQuery(args: QueryArgs): Promise<string> {
   const guard = await guardStatement(query, params);
 
   if (!guard.isRead) {
-    if (args.preview === true) {
+    // dryRun never commits. On its own (without preview and with write
+    // confirmation off) it used to be ignored, so the write ran for real.
+    if (args.dryRun === true && typeof args.confirmationToken === "string") {
+      throw new Error("dryRun cannot be combined with confirmationToken: a dry run is always rolled back. Call again without dryRun to execute.");
+    }
+    if (args.preview === true || (args.dryRun === true && currentCtx().profile.writeConfirmation === "off")) {
       return formatPreview(query, await buildWritePreview(query, params, args.dryRun === true), null);
     }
     const pending = await confirmWrite(query, params, args);
@@ -4593,15 +4916,37 @@ async function handleExportQuery(args: ExportArgs): Promise<string> {
   if (typeof args.fileName !== "string" || !/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,150}$/u.test(args.fileName) || args.fileName.includes("..")) {
     throw new Error("fileName must be a plain file name (letters, digits, '.', '_', '-'; no directories).");
   }
+  // Windows device names open the device, not a file, whatever the extension.
+  if (/^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)(?:\.|$)/i.test(args.fileName)) {
+    throw new Error("fileName must not be a reserved device name (CON, NUL, COM1, ...).");
+  }
   const fileName = args.fileName.toLowerCase().endsWith(`.${format}`) ? args.fileName : `${args.fileName}.${format}`;
   const target = path.join(dir, fileName);
   if (path.dirname(target) !== dir) throw new Error("fileName must not contain directories.");
   const maxRows = settings().export?.maxRows ?? 1_000_000;
   const params = parseParameters(args.parameters);
-  await guardStatement(args.query, params);
+  const guard = await guardStatement(args.query, params);
+  // An export is a read. Writes are refused outright rather than routed
+  // through write confirmation: `UPDATE ... OUTPUT inserted.*` used to run
+  // here immediately even with confirmation set to "token".
+  if (!guard.isRead) {
+    rejectStatement("export", "mssql_export_query only runs read-only statements. Use mssql_query for writes (with confirmation if configured).", args.query);
+  }
   fs.mkdirSync(dir, { recursive: true });
+  if (args.overwrite) {
+    // Overwriting follows symlinks with flag "w"; only replace a regular file.
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(target);
+    } catch {
+      st = null;
+    }
+    if (st && !st.isFile()) throw new Error(`'${fileName}' in the export directory is not a regular file (symlink, directory or device); refusing to overwrite it.`);
+  }
 
-  const out = fs.createWriteStream(target, { flags: args.overwrite ? "w" : "wx", encoding: "utf8", mode: 0o640 });
+  const c = fs.constants;
+  const overwriteFlags = c.O_WRONLY | c.O_CREAT | c.O_TRUNC | (c.O_NOFOLLOW ?? 0);
+  const out = fs.createWriteStream(target, { flags: (args.overwrite ? overwriteFlags : "wx") as string, encoding: "utf8", mode: 0o640 });
   await new Promise<void>((resolve, reject) => {
     out.once("open", () => resolve());
     out.once("error", (err: NodeJS.ErrnoException) =>
@@ -4698,7 +5043,7 @@ const JOBS = new Map<string, Job>();
 
 function jobOwner(): string {
   const id = currentCtx().identity;
-  return `${id.transport}:${id.user ?? "local"}`;
+  return `${id.transport}:${callerKeyOf(id)}`;
 }
 
 function sweepJobs(): void {
@@ -5274,7 +5619,8 @@ function packageVersion(): string {
 // Connections overview
 // ---------------------------------------------------------------------------
 function visibleConnections(identity: Identity): string[] {
-  const role = identity.role ? settings().roles?.[identity.role] : undefined;
+  const role = lookupRole(settings(), identity.role);
+  if (identity.role && !role) return [];
   const all = connectionNames();
   const allowed = role?.connections ? all.filter((c) => role.connections!.includes(c)) : all;
   const def = settings().defaultConnection;
@@ -5346,7 +5692,9 @@ function passesFilter(name: string, filter: { enabled?: string[]; disabled?: str
 function toolAllowed(name: string, identity: Identity): boolean {
   const s = settings();
   if (!passesFilter(name, s.tools)) return false;
-  const role = identity.role ? s.roles?.[identity.role] : undefined;
+  const role = lookupRole(s, identity.role);
+  // An identity whose role is not defined gets no tools (fail closed).
+  if (identity.role && !role) return false;
   if (role && !passesFilter(name, role.tools)) return false;
   if (name === "mssql_export_query" && !exportDir()) return false;
   return true;
@@ -5718,7 +6066,7 @@ function runtimeStatus(identity: Identity) {
 function recentAudit(identity: Identity, limit = 100): Array<Record<string, unknown>> {
   // Non-admin callers only see their own entries.
   const all = RECENT_AUDIT.slice(-limit);
-  return identity.role === "admin" || identity.transport === "stdio" ? all : all.filter((e) => e.user === identity.user);
+  return identity.role === "admin" || identity.transport === "stdio" ? all : all.filter((e) => e.principal === callerKeyOf(identity) || (!e.principal && !identity.principal && e.user === identity.user));
 }
 
 // Main server setup

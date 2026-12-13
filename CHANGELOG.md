@@ -8,6 +8,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Security fixes from an independent review of 2.1.0, reproduced live against
+SQL Server 2022 with a login that can write (so the database did not mask the
+guard). Offline battery 283/283, live integration test 48/48 (the new cases
+connect as `sa` on purpose and assert on the guard's own message).
+
+### Changed
+
+- **Read-only batches now refuse `SET` session options** other than
+  `SET NOCOUNT ON|OFF` (for example `SET TRANSACTION ISOLATION LEVEL`,
+  `SET ROWCOUNT`, `SET LANGUAGE`), plus `USE` and transaction control. Queries
+  that relied on them must drop them or move to a write-enabled connection
+  without a policy.
+- `mssql_query` with `dryRun: true` no longer executes anything for real (see
+  Security).
+
+### Security
+
+- **Read-only guard bypasses fixed.** All of these ran in read-only mode
+  before:
+  - writes with no space before the target: `SELECT 1 INTO[t]`,
+    `UPDATE[dbo].[W] ...`, `INSERT[dbo].[P] ...`;
+  - control characters (U+0001 etc.) as separators, e.g. `INTO\u0001t`;
+  - a bracketed `[@name]` target, taken for a table variable but really a
+    persistent table, also as a CTE name (`WITH [@c] AS (...) DELETE [@c]`);
+  - statements stacked after a read without `;`: `SELECT 1 DROP VIEW v`,
+    `DROP SYNONYM`, `CREATE DATABASE`, and `SELECT 1 BEGIN TRAN` (left an open
+    transaction on a pooled connection).
+
+  The SQL scanner now handles nested `/* */` comments and doubled `]]`, `''`
+  and `""` escapes, and read-only batches refuse DDL other than `#temp`,
+  `USE`, `SET` session options, transaction control, Service Broker
+  statements, `ENABLE/DISABLE TRIGGER` and `NEXT VALUE FOR`. Arguments of an
+  allow-listed `EXEC` must be literals, `@variables`, `NULL` or `DEFAULT`.
+- **Column policy bypass fixed.** Observed live: after
+  `mssql_explain` (actual) of `SELECT 1 SET QUOTED_IDENTIFIER OFF`, a following
+  `SELECT "Ssn"` returned a column denied by `denyColumns`. The likely cause is
+  the session option persisting on the pooled plan-capture connection, so the
+  statement was verified under different settings than it ran with. `SET` and
+  `USE` are now refused while a policy or `allowedDatabases` is active (also on
+  write-enabled connections), and every plan capture first resets the session
+  options.
+- **`allowedDatabases` no longer exempts `tempdb`**, so other sessions'
+  `##global` temp tables and `tempdb.sys.*` need it listed. Session-local
+  `#temp` tables are unaffected.
+- **`mssql_export_query` ran writes without confirmation** (e.g.
+  `UPDATE ... OUTPUT`). It now accepts read-only statements only, refuses to
+  overwrite through a link or into a non-regular file, and refuses reserved
+  device names.
+- **Always-blocked list bypass fixed.** `CREATE\u0001LOGIN` created a login in
+  write mode. Control characters now count as separators. Newly blocked:
+  `EXEC @variable`, procedures on linked servers, legacy security procedures
+  (`sp_addlogin`, `sp_password`, ...), extended-procedure management,
+  `sp_execute_external_script`, SQL Agent job procedures, Database Mail and
+  server traces.
+- **`dryRun` on its own executed for real** when `writeConfirmation` was
+  `off`. A call with `dryRun` now never commits, and `dryRun` together with
+  `confirmationToken` is an error.
+- **Session context:** each key is read back after it is set, and the
+  statement is not run if a value does not match.
+- **Write confirmation tokens** are bound to the caller's principal and to
+  parameter types and `OUTPUT` direction, not only to their values.
+
+### Changed (HTTP)
+
+- JWT: `issuer` and `audience` are required, `exp` must be present, `none` is
+  rejected, HS* algorithms cannot be used with a JWKS URI, and a changed
+  `jwksUri` is picked up on hot reload.
+- `roleMap` is an allow-list: a claim that is not in it is not used, even if
+  it equals a role name. When several claims match, configuration order wins.
+- Bearer tokens without a `role` are refused when roles are configured and no
+  `defaultRole` is set. Every role named by `defaultRole`, a token or
+  `roleMap` must exist, and an unknown role fails closed.
+- Sessions, jobs, OBO caches and the audit filter key on a stable principal
+  (`iss`/`tid`/`oid`) rather than the display name.
+- `auth: none` on a non-loopback bind is refused also after a hot reload.
+
 ## [2.1.0] — 2026-12-13
 
 A large feature release that closes the gaps from the feature-gap review:

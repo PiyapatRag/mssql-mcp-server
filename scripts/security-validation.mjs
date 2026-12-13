@@ -102,7 +102,9 @@ const factory = new Function(
    const __dirname = "/tmp";
    ${code}
    return { classifyQuery, findDangerousStatement, writesToPersistentTable, quoteTableName,
-            coerceInt, describeError, handleMssqlQuery, READ_ONLY };`
+            coerceInt, describeError, handleMssqlQuery, READ_ONLY,
+            checkReferencesAgainstPolicy, checkDatabaseFence, digestValue, sessionContextPrefix,
+            NO_OBJECT_RESTRICTIONS, POLICY_NO_PLAN_OK };`
 );
 const api = factory(require, {});
 
@@ -160,7 +162,7 @@ check("keyword hidden in bracket identifier is fine", classify("SELECT [update] 
 
 console.log("\n=== C. Dangerous statements blocked in BOTH modes (findDangerousStatement) ===");
 const danger = (q) => api.findDangerousStatement(q) !== null;
-const writes = (q) => api.writesToPersistentTable(q);
+const writes = (q, opts) => api.writesToPersistentTable(q, opts);
 check("xp_cmdshell", danger("EXEC xp_cmdshell 'dir'"), true);
 check("sp_configure", danger("EXEC sp_configure 'show advanced', 1"), true);
 check("DROP DATABASE", danger("DROP DATABASE prod"), true);
@@ -387,6 +389,147 @@ check("redaction keeps user", red.connections.d.auth.user, "u");
 const loaded = cfg.loadSettings({}, { MSSQL_SERVER: "db\\SQL2022", MSSQL_USER: "u", MSSQL_PASSWORD: "p", MSSQL_DATABASE: "x" });
 check("env yields a default connection", Object.keys(loaded.settings.connections).join(), "default");
 check("connection defaults to read-only", loaded.settings.connections.default.readOnly !== false, true);
+console.log("\n=== M. Read-only guard: bypasses found in the 2026-12 review (all reproduced live as sa) ===");
+const C1 = "\u0001";
+// Keyword followed directly by a delimited identifier (no whitespace).
+check("SELECT ... INTO[NewTable]", classify("SELECT 1 AS a INTO[R1_NewTable]"), "rejected");
+check('SELECT ... INTO"NewTable"', classify('SELECT 1 AS a INTO"NewTable"'), "rejected");
+check("DECLARE; UPDATE[dbo].[W]", classify("DECLARE @x int; UPDATE[dbo].[W] SET v = N'R2'"), "rejected");
+check("INSERT[dbo].[P](id)", classify("INSERT[dbo].[P](id) VALUES(302)"), "rejected");
+check("DECLARE; DELETE[dbo].[Users]", classify("DECLARE @x int; DELETE[dbo].[Users]"), "rejected");
+check("DECLARE; TRUNCATE TABLE[dbo].[Users]", classify("DECLARE @x int; TRUNCATE TABLE[dbo].[Users]"), "rejected");
+check("CREATE TABLE #t then CREATE TABLE[dbo].[evil]", classify("CREATE TABLE #t(a int) CREATE TABLE[dbo].[evil](a int)"), "rejected");
+check("CREATE UNIQUE INDEX ix ON[dbo].[t]", classify("DECLARE @x int; CREATE UNIQUE INDEX ix ON[dbo].[t](a)"), "rejected");
+// C0 control characters are whitespace to SQL Server.
+check("INTO<U+0001>T", classify(`SELECT 1 AS a INTO${C1}R4_NewT`), "rejected");
+check("DECLARE; UPDATE<U+0001>t", classify(`DECLARE @x int; UPDATE${C1}dbo.P SET id = 305`), "rejected");
+check("DECLARE; DROP<U+0001>TABLE", classify(`DECLARE @x int; DROP${C1}TABLE dbo.Users`), "rejected");
+check("write mode: DROP<U+0001>DATABASE blocked", danger(`DROP${C1}DATABASE prod`), true);
+check("write mode: CREATE<U+0001>LOGIN blocked", danger(`CREATE${C1}LOGIN x WITH PASSWORD = 'p'`), true);
+check("write mode: BULK<U+0001>INSERT blocked", danger(`BULK${C1}INSERT t FROM 'c:\\x'`), true);
+check("write mode: ALTER<U+001F>DATABASE blocked", danger("ALTER\u001fDATABASE x SET OFFLINE"), true);
+// Bracketed @name is an ordinary identifier, not a table variable.
+check("SELECT ... INTO [@evil]", classify("SELECT 1 AS a INTO [@R6_evil]"), "rejected");
+check("UPDATE [@a] ... FROM dbo.Users AS [@a]", classify("DECLARE @x int; UPDATE [@a] SET Email = N'x' FROM dbo.Users AS [@a]"), "rejected");
+check("DELETE [@a] FROM dbo.Users AS [@a]", classify("DECLARE @x int; DELETE [@a] FROM dbo.Users AS [@a]"), "rejected");
+check("CTE named [@c] then DELETE", classify("WITH [@c] AS (SELECT * FROM dbo.C) DELETE FROM [@c]"), "rejected");
+check("CTE named #c then DELETE", classify("WITH #c AS (SELECT * FROM dbo.C) DELETE FROM #c"), "rejected");
+check("UPDATE #a ... FROM dbo.Users AS #a (alias)", classify("DECLARE @x int; UPDATE #a SET Email = N'x' FROM dbo.Users AS #a"), "rejected");
+check("DELETE #a FROM dbo.Users #a (alias, no AS)", classify("DECLARE @x int; DELETE #a FROM dbo.Users #a"), "rejected");
+// Statements with no single target, stacked without ';'.
+for (const [label, q] of [
+  ["SELECT 1 DROP VIEW", "SELECT 1 AS a DROP VIEW dbo.xv"],
+  ["DECLARE; DROP SYNONYM", "DECLARE @x int; DROP SYNONYM dbo.syn"],
+  ["SELECT 1 CREATE DATABASE", "SELECT 1 AS a CREATE DATABASE McpR10"],
+  ["SELECT 1 BEGIN TRAN", "SELECT 1 AS a BEGIN TRAN"],
+  ["SELECT 1 COMMIT", "SELECT 1 AS a COMMIT"],
+  ["SELECT 1 USE master", "SELECT 1 AS a USE master"],
+  ["SELECT 1 SET QUOTED_IDENTIFIER OFF", "SELECT 1 SET QUOTED_IDENTIFIER OFF"],
+  ["SELECT 1 SET IMPLICIT_TRANSACTIONS ON", "SELECT 1 SET IMPLICIT_TRANSACTIONS ON"],
+  ["SELECT 1 SET ROWCOUNT 1", "SELECT 1 SET ROWCOUNT 1"],
+  ["SELECT 1 SET NOEXEC ON", "SELECT 1 SET NOEXEC ON"],
+  ["DECLARE; ALTER INDEX REBUILD", "DECLARE @x int; ALTER INDEX ALL ON dbo.t REBUILD"],
+  ["DECLARE; ALTER SCHEMA TRANSFER", "DECLARE @x int; ALTER SCHEMA s TRANSFER dbo.t"],
+  ["DECLARE; CREATE STATISTICS", "DECLARE @x int; CREATE STATISTICS st ON dbo.t (a)"],
+  ["DECLARE; DISABLE TRIGGER", "DECLARE @x int; DISABLE TRIGGER ALL ON dbo.t"],
+  ["SELECT NEXT VALUE FOR", "SELECT NEXT VALUE FOR dbo.seq"],
+  ["DECLARE; WRITETEXT", "DECLARE @p varbinary(16); WRITETEXT dbo.t.c @p 'x'"],
+  ["DECLARE; RECEIVE TOP(1)", "DECLARE @x int; RECEIVE TOP(1) * FROM dbo.q"],
+  ["DECLARE; SEND ON CONVERSATION", "DECLARE @h uniqueidentifier; SEND ON CONVERSATION @h"],
+  ["SELECT 1 CHECKPOINT", "SELECT 1 CHECKPOINT"],
+]) check(label, classify(q), "rejected");
+// Scanner: nested comments and ]] escapes must match SQL Server's tokenizer.
+check("nested /* /* */ */ hides a quote", classify("SELECT 1 /* /* */ ' */ UPDATE dbo.t SET a = 1 --'"), "rejected");
+check("]] escape in brackets hides a quote", classify("SELECT [x]]'] , 1 UPDATE dbo.t SET a = 1 --'"), "rejected");
+check("write mode: nested comment cannot hide xp_cmdshell", danger("SELECT 1 /* /* */ ' */ EXEC xp_cmdshell 'whoami' --'"), true);
+// EXEC: nothing may follow the parameter list; names are parsed in full.
+check("EXEC allowed-proc then UPDATE (no ';')", classify("EXEC dbo.GetReport UPDATE dbo.Users SET IsAdmin = 1"), "rejected");
+check("EXEC allowed-proc @id=5 then DELETE", classify("EXEC dbo.GetReport @id = 5 DELETE FROM dbo.Users"), "rejected");
+check("EXEC allowed-proc then EXEC other", classify("EXEC dbo.GetReport EXEC dbo.OtherProc"), "rejected");
+check("EXEC name with É parsed in full", api.classifyQuery("EXEC dbo.GetReportÉ").procName, "dbo.GetReportÉ");
+check("EXEC with literals/variables/OUTPUT still exec", classify("EXEC dbo.GetReport @id = 5, @name = N'x', @out = @o OUTPUT, @d = DEFAULT, @n = NULL"), "exec");
+check("EXEC @rc = proc still exec", classify("EXEC @rc = dbo.GetReport 1, 'a'"), "exec");
+check("EXEC ... WITH RECOMPILE still exec", classify("EXEC dbo.GetReport 1 WITH RECOMPILE"), "exec");
+check("EXEC bare-word parameter refused", classify("EXEC dbo.GetReport abc"), "rejected");
+// Procedure name held in a variable (write mode).
+check("write mode: EXEC @p (name in variable) blocked", danger("DECLARE @p sysname = N'xp_cmdshell'; EXEC @p N'whoami'"), true);
+check("write mode: EXEC @rc = @p blocked", danger("DECLARE @p sysname = N'sp_configure'; EXEC @rc = @p"), true);
+check("write mode: EXEC @rc = dbo.Proc allowed", danger("DECLARE @rc int; EXEC @rc = dbo.Proc 1"), false);
+check("write mode: full-width [ｘｐ＿ｃｍｄｓｈｅｌｌ] blocked", danger("EXEC [ｘｐ＿ｃｍｄｓｈｅｌｌ] 'whoami'"), true);
+for (const proc of ["sp_addlogin", "sp_password", "sp_adduser", "sp_start_job", "sp_add_jobstep", "sp_execute_external_script", "xp_servicecontrol", "sp_addextendedproc", "sp_send_dbmail", "xp_instance_regread", "sp_procoption", "sp_addlinkedsrvlogin", "sp_trace_create"]) {
+  check(`write mode: ${proc} blocked`, danger(`EXEC ${proc} 'x'`), true);
+}
+// Legitimate reads that must keep working.
+check("column named [Drop] still read", classify("SELECT [Drop], \"Commit\" FROM dbo.t"), "read");
+check("OPTION (USE HINT) still read", classify("SELECT * FROM dbo.t OPTION (USE HINT('DISABLE_OPTIMIZED_NESTED_LOOP'))"), "read");
+check("SET @var in DECLARE batch still read", classify("DECLARE @x int; SET @x = 5; SELECT @x"), "read");
+check("SET NOCOUNT ON in DECLARE batch still read", classify("DECLARE @x int; SET NOCOUNT ON; SELECT 1"), "read");
+check("UPDATE @t SET col = in batch still read", classify("DECLARE @t TABLE (a int); INSERT @t VALUES (1); UPDATE @t SET a = 2; SELECT * FROM @t"), "read");
+check("UPDATE #t ... FROM #t JOIN dbo.x still read", classify("CREATE TABLE #t (a int); UPDATE #t SET a = x.a FROM #t JOIN dbo.X x ON x.a = #t.a; SELECT * FROM #t"), "read");
+check("CREATE INDEX on #temp still read", classify("CREATE TABLE #t (a int); CREATE NONCLUSTERED INDEX ix ON #t (a); SELECT * FROM #t"), "read");
+check("DROP TABLE #temp still read", classify("CREATE TABLE #t (a int); SELECT * FROM #t; DROP TABLE #t"), "read");
+check("OFFSET/FETCH NEXT still read", classify("SELECT a FROM dbo.t ORDER BY a OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"), "read");
+check("column named Receive still read", classify("SELECT receive FROM dbo.t"), "read");
+// Procedure bodies: SET options / transactions are scoped to the procedure.
+check("proc body with SET NOCOUNT/XACT_ABORT is read-only", writes("dbo.p AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; SELECT * FROM dbo.t END", { batch: false }), false);
+check("proc body with DROP VIEW is not read-only", writes("dbo.p AS BEGIN SELECT 1; DROP VIEW dbo.v END", { batch: false }), true);
+
+console.log("\n=== N. Access policy decisions (fail closed) ===");
+const ref = (o) => ({ statements: [], objects: [], columns: [], functions: [], remote: false, ...o });
+const stmt = (type, extra = {}) => ({ type, element: "StmtSimple", text: "", hasPlan: false, expanded: false, ...extra });
+const denySsn = { allowLists: [], deny: [], denyColumns: [{ db: null, schema: null, table: null, column: "ssn", source: "*.Ssn" }], allowSystemObjects: true };
+const pol = (r, p = api.NO_OBJECT_RESTRICTIONS) => api.checkReferencesAgainstPolicy(ref(r), p) !== null;
+check("SET ON/OFF refused under a policy", pol({ statements: [stmt("SET ON/OFF")] }), true);
+check("unknown planless statement refused", pol({ statements: [stmt("FOO")] }), true);
+check("empty statement type refused", pol({ statements: [stmt("")] }), true);
+check("DDL (TRUNCATE TABLE) refused", pol({ statements: [stmt("TRUNCATE TABLE")] }), true);
+check("unexpanded EXECUTE PROC (encrypted) refused", pol({ statements: [stmt("EXECUTE PROC", { expanded: false })] }), true);
+check("sp_executesql inside a procedure refused", pol({ statements: [stmt("EXECUTE PROC", { expanded: true, text: "EXEC sp_executesql @s" })] }), true);
+check("linked server refused", pol({ remote: true }), true);
+check("user function refused", pol({ functions: ["[McpIt].[dbo].[fn]"] }), true);
+check("denied column via ##global temp refused", pol({ columns: [{ database: "tempdb", schema: "dbo", table: "##g", column: "Ssn" }] }, denySsn), true);
+check("denied column in #local temp ignored", pol({ columns: [{ database: "tempdb", schema: "dbo", table: "#t", column: "Ssn" }] }, denySsn), false);
+check("ASSIGN alone allowed", pol({ statements: [stmt("ASSIGN")] }), false);
+const fence = (objs, stmts = []) => api.checkDatabaseFence(ref({ objects: objs, statements: stmts }), ["McpIt"]) !== null;
+check("fence: other user database refused", fence([{ database: "McpOther", schema: "dbo", table: "Secret", isTemp: false }]), true);
+check("fence: tempdb permanent / ##global refused", fence([{ database: "tempdb", schema: "dbo", table: "##g", isTemp: false }]), true);
+check("fence: #local temp allowed", fence([{ database: "tempdb", schema: "dbo", table: "#t", isTemp: true }]), false);
+check("fence: allowed database ok", fence([{ database: "McpIt", schema: "dbo", table: "t", isTemp: false }]), false);
+check("fence: USE refused", fence([], [stmt("USE DATABASE", { element: "StmtUseDb" })]), true);
+const planRefs = buildRequire("./plan.js").extractPlanReferences;
+const objXml = (t, db = "tempdb") => `<ShowPlanXML><Object Database="[${db}]" Schema="[dbo]" Table="[${t}]" /></ShowPlanXML>`;
+check("plan: ##global temp is not session-local", planRefs(objXml("##g")).objects[0].isTemp, false);
+check("plan: permanent tempdb table is not session-local", planRefs(objXml("Perm")).objects[0].isTemp, false);
+check("plan: #local temp is session-local", planRefs(objXml("#t__________0001")).objects[0].isTemp, true);
+
+console.log("\n=== O. Write confirmation and session context ===");
+const dv = (v) => JSON.stringify(api.digestValue(v));
+check("digest: null vs 'null' differ", dv(null) !== dv("null"), true);
+check("digest: 1 vs '1' differ", dv(1) !== dv("1"), true);
+check("digest: true vs 'true' differ", dv(true) !== dv("true"), true);
+check("digest: 0xFF vs 0xFE differ", dv(Buffer.from([0xff])) !== dv(Buffer.from([0xfe])), true);
+const scp = api.sessionContextPrefix({ tenant_id: 42, name: "o'brien" });
+check("session context: value verified after set (THROW)", /THROW 50001/.test(scp) && (scp.match(/THROW/g) ?? []).length === 2, true);
+check("session context: quotes escaped", scp.includes("N'o''brien'"), true);
+
+console.log("\n=== P. HTTP authentication configuration ===");
+const roles = { reader: {}, dba: {} };
+const v = (http, extra = {}) => cfg.validateSettings({ connections: { d: {} }, roles, http, ...extra }).join(" | ");
+check("jwt without issuer refused", /needs issuer/.test(v({ auth: { type: "jwt", jwksUri: "https://x/keys", audience: "api://a" } })), true);
+check("jwt without audience refused", /needs audience/.test(v({ auth: { type: "jwt", jwksUri: "https://x/keys", issuer: "https://i" } })), true);
+check("jwt with issuer + audience accepted", v({ auth: { type: "jwt", jwksUri: "https://x/keys", issuer: "https://i", audience: "api://a" } }), "");
+check("jwt alg 'none' refused", /'none' is not supported/.test(v({ auth: { type: "jwt", jwksUri: "https://x/keys", issuer: "i", audience: "a", algorithms: ["none"] } })), true);
+check("bearer token without role refused when roles exist", /needs a role/.test(v({ auth: { type: "bearer", tokens: [{ name: "t", token: "x" }] } })), true);
+check("roleMap to undefined role refused", /not defined/.test(v({ auth: { type: "jwt", jwksUri: "https://x/k", issuer: "i", audience: "a", roleMap: { G1: "ghost" } } })), true);
+check("lookupRole ignores prototype keys", cfg.lookupRole({ roles }, "constructor") === undefined && cfg.lookupRole({ roles }, "__proto__") === undefined, true);
+check("lookupRole finds a defined role", cfg.lookupRole({ roles }, "dba") !== undefined, true);
+const httpMod = buildRequire("./http.js");
+const rr = (claims, auth, s = { roles }) => httpMod.resolveRole(claims, { type: "jwt", ...auth }, s);
+check("roleMap is an allow-list: unmapped 'dba' not granted", rr({ roles: ["dba"] }, { roleMap: { G1: "reader" } }), null);
+check("roleMap maps a listed group", rr({ roles: ["G1"] }, { roleMap: { G1: "reader" } }), "reader");
+check("no roleMap: prototype key not a role", rr({ roles: ["constructor"] }, {}), null);
+check("several roles: config order wins, not claim order", rr({ roles: ["dba", "reader"] }, {}), "reader");
+
 console.log(`\n========== RESULT: ${pass} passed, ${fail} failed ==========`);
 if (failures.length) {
   console.log("Failures:");

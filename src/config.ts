@@ -632,6 +632,22 @@ export function connectionFromEnv(env: NodeJS.ProcessEnv, warnings: string[]): C
 const NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
+/**
+ * The role definition named `name`, or undefined. An own-property lookup: a
+ * plain `roles[name]` also finds Object.prototype members, so a token whose
+ * role claim is "constructor" or "__proto__" resolved to an empty — and
+ * therefore unrestricted — "role".
+ */
+export function lookupRole(s: ServerSettings, name: string | null | undefined): RoleSettings | undefined {
+  if (!name || !s.roles || !Object.prototype.hasOwnProperty.call(s.roles, name)) return undefined;
+  return s.roles[name];
+}
+
+/** True when the configuration defines at least one role. */
+export function hasRoles(s: ServerSettings): boolean {
+  return Boolean(s.roles && Object.keys(s.roles).length > 0);
+}
+
 export function validateSettings(s: ServerSettings): string[] {
   const errors: string[] = [];
   const conns = s.connections ?? {};
@@ -690,6 +706,32 @@ export function validateSettings(s: ServerSettings): string[] {
   }
   if (auth?.type === "jwt" && !auth.jwksUri && !auth.secret) {
     errors.push("http.auth.type 'jwt' needs jwksUri (RS*/ES*/PS*) or secret (HS256).");
+  }
+  // Without issuer and audience, ANY token the keys verify is accepted:
+  // Microsoft Entra signs tokens for every tenant and application with the
+  // same keys, so a JWKS URI alone would admit tokens minted for other apps.
+  if (auth?.type === "jwt" && !auth.issuer) {
+    errors.push("http.auth.type 'jwt' needs issuer (MSSQL_HTTP_JWT_ISSUER); without it a token from any issuer the keys verify is accepted.");
+  }
+  if (auth?.type === "jwt" && (!auth.audience || (Array.isArray(auth.audience) && auth.audience.length === 0))) {
+    errors.push("http.auth.type 'jwt' needs audience (MSSQL_HTTP_JWT_AUDIENCE); without it a token issued for any other API is accepted.");
+  }
+  if (auth?.type === "jwt" && auth.algorithms) {
+    const okAlgs = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "HS256", "HS384", "HS512"]);
+    for (const a of auth.algorithms) if (!okAlgs.has(a)) errors.push(`http.auth.algorithms: '${a}' is not supported.`);
+    const symmetric = auth.algorithms.some((a) => a.startsWith("HS"));
+    if (symmetric && auth.jwksUri) errors.push("http.auth.algorithms: HS* algorithms cannot be used with jwksUri.");
+    if (!symmetric && auth.secret) errors.push("http.auth.algorithms: a secret needs an HS* algorithm.");
+  }
+  // A bearer token without a role would be unrestricted while every JWT must
+  // carry a configured role; require an explicit role (or a defaultRole).
+  if (auth?.type === "bearer" && hasRoles(s) && !auth.defaultRole && !s.role) {
+    for (const [i, t] of (auth.tokens ?? []).entries()) {
+      if (!t.role) errors.push(`http.auth.tokens['${t.name ?? i + 1}'] needs a role: roles are configured, and a token without one would be unrestricted.`);
+    }
+  }
+  for (const r of [auth?.defaultRole, ...(auth?.tokens ?? []).map((t) => t.role), ...Object.values(auth?.roleMap ?? {})]) {
+    if (r && !lookupRole(s, r)) errors.push(`http.auth refers to role '${r}', which is not defined under "roles".`);
   }
   return errors;
 }

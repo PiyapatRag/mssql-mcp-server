@@ -257,7 +257,10 @@ The essentials:
   against their compiled plan, like a [policy](#object-and-column-policies), so
   three-part names and `USE` cannot reach other databases. This needs
   `GRANT SHOWPLAN`, and statements without a verifiable plan, such as DDL, are
-  refused.
+  refused. `tempdb` is not exempt: list it to allow `tempdb.sys.*` or other
+  sessions' `##global` temp tables (your own `#temp` tables always work).
+  `SET` session options and `USE` are refused while a policy or
+  `allowedDatabases` is active.
 - **Custom tools:** named, typed, parameterized SQL that appears in
   `tools/list` like a built-in tool. Custom tools pass the same guard and
   policy checks as `mssql_query`.
@@ -282,6 +285,14 @@ Everything else is rejected: writes and DDL on persistent objects, dynamic SQL,
 `EXEC` inside batches, `DBCC`, and statements stacked after a
 `SELECT`/`WITH`/`EXEC`. Identifiers in any script (Thai, accented, CJK, and so
 on) are recognised as write targets.
+
+Read-only batches also refuse anything that changes the session or
+transaction state rather than data: `SET` session options (only
+`SET NOCOUNT ON|OFF` and `SET @variable = ...` are allowed), `USE`,
+`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVE TRAN`, any `DROP`/`ALTER`/`CREATE` other
+than of a `#temp` table, `TRUNCATE`, Service Broker statements,
+`ENABLE`/`DISABLE TRIGGER` and `NEXT VALUE FOR`. `EXEC` of an allow-listed
+procedure takes only literal, `@variable`, `NULL` or `DEFAULT` arguments.
 
 ### Write mode (`MSSQL_READ_ONLY=false` / `"readOnly": false` / `--write`)
 
@@ -317,7 +328,10 @@ puts a person in the loop:
   `token`.
 - **`preview: true`** returns the preview without executing anything.
   **`dryRun: true`** also executes the statement inside a transaction that is
-  always rolled back, and reports the real rows affected.
+  always rolled back, and reports the real rows affected. A call with `dryRun`
+  **never** commits, also when `writeConfirmation` is `off`, and `dryRun`
+  cannot be combined with `confirmationToken`: call again without it to
+  execute.
 
   Dry runs and actual plans refuse statements containing `COMMIT`, `ROLLBACK`,
   `BEGIN`/`SAVE TRAN` or `SET IMPLICIT_TRANSACTIONS`. On write-enabled
@@ -439,7 +453,7 @@ Most accept `response_format`: `markdown` (default for exploration), `json`
 | `mssql_explain` | Execution plan. `estimated` compiles only; `actual` executes inside an always-rolled-back transaction and reports real row counts. Gives the statements, costliest operators, estimated vs actual rows, missing-index suggestions with `CREATE INDEX` text, and plan warnings; `includeXml` adds the raw showplan. |
 | `mssql_execute_procedure` | Call a procedure with typed input and `OUTPUT` parameters (`{"Count": {"type": "int", "output": true}}`). Returns every result set, the return value and the output values. Subject to `allowedProcedures`. |
 | `mssql_job_start` / `mssql_job_status` / `mssql_job_cancel` / `mssql_job_list` | Run a long read query in the background, poll it, page through its rows, or cancel it on the server. Jobs belong to the caller who started them and expire after an hour. |
-| `mssql_export_query` | Stream a full result set to a CSV, JSON or JSON-lines file inside the export directory. Shown only when `MSSQL_EXPORT_DIR` / `export.dir` is set; plain file names only, no overwrite unless asked. |
+| `mssql_export_query` | Stream a full result set to a CSV, JSON or JSON-lines file inside the export directory. Shown only when `MSSQL_EXPORT_DIR` / `export.dir` is set; plain file names only, no overwrite unless asked (and never through a link). Read-only statements only, also on a write-enabled connection. |
 | `mssql_test_connection` | Server, version, edition and its limits, database, login and mode. |
 | `mssql_list_connections` | Connections available to this caller, with mode, databases, policy and confirmation settings. |
 
@@ -520,11 +534,17 @@ client).
   because a trusted proxy authenticates.
 - **Bearer tokens:** `MSSQL_HTTP_TOKENS` (comma-separated), or
   `http.auth.tokens` with a `role` and `name` per token. Store tokens as
-  `sha256` hashes in shared files.
+  `sha256` hashes in shared files. When roles are configured, every token
+  needs a `role` unless `defaultRole` is set; a token without one is refused.
 - **JWT / OAuth 2.1:** `http.auth.type: "jwt"` validates tokens against a JWKS
-  URI (Entra ID, Auth0, Keycloak, ...) or an HS256 secret, with issuer,
-  audience and `requiredScopes`. `roleClaim` / `roleMap` map token roles to
-  configured roles, and `userClaim` names the user in the audit log.
+  URI (Entra ID, Auth0, Keycloak, ...) or an HS256 secret. `issuer` and
+  `audience` are **required**, `exp` must be present, and `algorithms` may not
+  mix HS* with a JWKS URI. `requiredScopes` adds a scope check.
+  `roleClaim` / `roleMap` map token roles to configured roles: with a
+  `roleMap`, only the claims it lists are accepted (a claim that happens to
+  equal a role name is not), and when several match, the first role in the
+  configuration wins. `userClaim` names the user in the audit log.
+  Every role named by `defaultRole`, a token or `roleMap` must exist.
   `/.well-known/oauth-protected-resource` (RFC 9728) and `WWW-Authenticate`
   headers let MCP clients discover the authorization server.
 - **Per-user database identity:** a connection with `auth.type: "entra-obo"`
@@ -533,11 +553,14 @@ client).
 - **Session binding:** a session can only be used by the identity that created
   it.
 - **DNS-rebinding protection:** the `Host` and `Origin` headers are checked
-  (`http.allowedHosts`, `http.allowedOrigins`).
+  (`http.allowedHosts`, `http.allowedOrigins`). On a loopback bind the `Host`
+  allow-list defaults to `127.0.0.1`/`localhost`/`[::1]` on the port; on any
+  other bind `Host` is checked only when you set `http.allowedHosts`.
 - **`/healthz`** stays unauthenticated, for probes.
 
 **Web UI** (`MSSQL_HTTP_UI=true` → `/ui`): connection status, a query console,
-the tool list and the recent audit trail. It uses the same authentication and
+the tool list and the recent audit trail. The `/ui` page itself is a static
+shell with no data; every `/ui/api/*` call uses the same authentication and
 role checks as MCP.
 
 ## Docker

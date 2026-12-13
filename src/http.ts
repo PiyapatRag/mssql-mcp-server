@@ -16,13 +16,20 @@ import * as crypto from "crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import type { HttpAuthSettings, ServerSettings } from "./config.js";
+import { hasRoles, lookupRole, type HttpAuthSettings, type ServerSettings } from "./config.js";
 import { metricsSnapshot, renderPrometheus, type Gauge } from "./telemetry.js";
 import { UI_HTML } from "./ui.js";
 
 export interface HttpIdentity {
   role: string | null;
+  /** Display name for logs and the UI (may be a mutable claim such as preferred_username). */
   user: string | null;
+  /**
+   * Stable, issuer-scoped caller key that sessions, jobs, write-confirmation
+   * tokens, On-Behalf-Of pools and the audit view are bound to. Two different
+   * callers can share a display name; they never share a principal.
+   */
+  principal?: string | null;
   claims?: Record<string, unknown>;
   token?: string;
   transport: "stdio" | "http";
@@ -81,6 +88,7 @@ interface JoseModule {
 }
 let joseModule: JoseModule | null = null;
 let remoteJwks: unknown = null;
+let remoteJwksUri: string | null = null;
 
 async function jose(): Promise<JoseModule> {
   if (!joseModule) joseModule = (await import("jose")) as unknown as JoseModule;
@@ -108,21 +116,39 @@ function unauthorized(req: http.IncomingMessage, auth: HttpAuthSettings | undefi
   return new HttpError(401, message, { "WWW-Authenticate": header });
 }
 
-function resolveRole(claims: Record<string, unknown>, auth: HttpAuthSettings, settings: ServerSettings): string | null {
+// Roles from the token's role claim.
+//   - With a roleMap, ONLY mapped values count: the map is an allow-list. An
+//     unmapped value used to pass through unchanged, so a token carrying the
+//     literal role name "dba" got the dba role without the map granting it.
+//   - Without a roleMap, a value must name a configured role (own property).
+//   - Several matching values: the role listed FIRST in the configuration's
+//     "roles" wins, so the result does not depend on the order the identity
+//     provider emits claims in. Order roles from least to most privileged if
+//     you want least privilege to win.
+export function resolveRole(claims: Record<string, unknown>, auth: HttpAuthSettings, settings: ServerSettings): string | null {
   const claimName = auth.roleClaim ?? "roles";
   const raw = claims[claimName];
   const values = Array.isArray(raw) ? raw.map(String) : typeof raw === "string" ? raw.split(/[\s,]+/).filter(Boolean) : [];
+  const map = auth.roleMap;
+  const candidates = new Set<string>();
   for (const v of values) {
-    const mapped = auth.roleMap?.[v] ?? v;
-    if (settings.roles?.[mapped]) return mapped;
+    const mapped = map ? (Object.prototype.hasOwnProperty.call(map, v) ? map[v] : undefined) : v;
+    if (mapped && lookupRole(settings, mapped)) candidates.add(mapped);
   }
+  for (const name of Object.keys(settings.roles ?? {})) if (candidates.has(name)) return name;
   return auth.defaultRole ?? settings.role ?? null;
 }
 
-async function authenticate(req: http.IncomingMessage, settings: ServerSettings): Promise<HttpIdentity> {
+async function authenticate(req: http.IncomingMessage, settings: ServerSettings, bind: { host: string }): Promise<HttpIdentity> {
   const auth = settings.http?.auth;
   if (!auth || auth.type === "none") {
-    return { role: auth?.defaultRole ?? settings.role ?? null, user: "anonymous", transport: "http" };
+    // The startup check refuses a public bind without auth, but the config can
+    // be hot-reloaded afterwards: re-check on every request so a reload that
+    // drops http.auth cannot open a public port to anonymous callers.
+    if (!LOOPBACK.has(bind.host) && !settings.http?.allowInsecureNoAuth) {
+      throw new HttpError(503, "HTTP authentication is not configured for a non-loopback bind (the configuration changed after startup); refusing requests.");
+    }
+    return { role: auth?.defaultRole ?? settings.role ?? null, user: "anonymous", principal: "anonymous", transport: "http" };
   }
   const token = bearerToken(req);
   if (!token) throw unauthorized(req, auth, "missing bearer token");
@@ -133,8 +159,11 @@ async function authenticate(req: http.IncomingMessage, settings: ServerSettings)
       const expected = t.sha256 ? t.sha256.toLowerCase() : t.token ? sha256Hex(t.token) : null;
       if (expected && /^[0-9a-f]{64}$/.test(expected) && timingSafeEqualHex(digest, expected)) {
         const role = t.role ?? auth.defaultRole ?? settings.role ?? null;
-        if (role && !settings.roles?.[role]) throw new HttpError(500, `token '${t.name ?? i + 1}' maps to unknown role '${role}'`);
-        return { role, user: t.name ?? `token${i + 1}`, transport: "http" };
+        if (role && !lookupRole(settings, role)) throw new HttpError(500, `token '${t.name ?? i + 1}' maps to unknown role '${role}'`);
+        if (!role && hasRoles(settings)) throw new HttpError(403, `token '${t.name ?? i + 1}' has no role, and roles are configured on this server`);
+        // The principal is the token's digest prefix: unique per token even
+        // when two entries share a name.
+        return { role, user: t.name ?? `token${i + 1}`, principal: `bearer:${expected.slice(0, 16)}`, transport: "http" };
       }
     }
     throw unauthorized(req, auth, "invalid token");
@@ -144,14 +173,23 @@ async function authenticate(req: http.IncomingMessage, settings: ServerSettings)
   const j = await jose();
   let payload: Record<string, unknown>;
   try {
+    // Config validation requires issuer and audience; refuse here as well so a
+    // hot-reloaded configuration without them cannot accept arbitrary tokens.
+    if (!auth.issuer || !auth.audience) throw new Error("server configuration lacks http.auth.issuer / audience");
     const opts = {
       issuer: auth.issuer,
       audience: auth.audience,
       algorithms: auth.algorithms ?? (auth.secret ? ["HS256"] : ["RS256", "RS384", "RS512", "PS256", "ES256", "ES384"]),
       clockTolerance: 30,
+      // A signed token without exp would never expire.
+      requiredClaims: ["exp"],
     };
     if (auth.jwksUri) {
-      if (!remoteJwks) remoteJwks = j.createRemoteJWKSet(new URL(auth.jwksUri));
+      // Rebuilt when a hot reload changes the key set URI.
+      if (!remoteJwks || remoteJwksUri !== auth.jwksUri) {
+        remoteJwks = j.createRemoteJWKSet(new URL(auth.jwksUri));
+        remoteJwksUri = auth.jwksUri;
+      }
       payload = (await j.jwtVerify(token, remoteJwks, opts)).payload as Record<string, unknown>;
     } else {
       payload = (await j.jwtVerify(token, new TextEncoder().encode(auth.secret ?? ""), opts)).payload as Record<string, unknown>;
@@ -169,14 +207,16 @@ async function authenticate(req: http.IncomingMessage, settings: ServerSettings)
     }
   }
   const role = resolveRole(payload, auth, settings);
-  if (settings.roles && Object.keys(settings.roles).length > 0 && !role) {
+  if (hasRoles(settings) && !role) {
     throw new HttpError(403, "token carries no role that is configured on this server");
   }
   const userClaim = auth.userClaim;
   const user = String(
     (userClaim ? payload[userClaim] : undefined) ?? payload.preferred_username ?? payload.upn ?? payload.email ?? payload.oid ?? payload.sub ?? "unknown"
   );
-  return { role, user, claims: payload, token, transport: "http" };
+  // Bound to issuer + tenant + immutable subject, never to a display claim.
+  const principal = `jwt:${String(payload.iss)}|${String(payload.tid ?? "")}|${String(payload.oid ?? payload.sub ?? `user:${user}`)}`;
+  return { role, user, principal, claims: payload, token, transport: "http" };
 }
 
 // --- Helpers ------------------------------------------------------------------
@@ -279,7 +319,7 @@ export async function startHttpServer(deps: HttpDeps): Promise<http.Server> {
 
     if (url.pathname === "/metrics") {
       if (!metricsEnabled) return sendJson(res, 404, { error: "metrics disabled (set http.metrics)" });
-      if (!metricsPublic) await authenticate(req, settings);
+      if (!metricsPublic) await authenticate(req, settings, { host });
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
       res.end(renderPrometheus(deps.gauges()));
       return;
@@ -300,7 +340,7 @@ export async function startHttpServer(deps: HttpDeps): Promise<http.Server> {
 
     if (url.pathname.startsWith("/ui/api/")) {
       if (!settings.http?.ui) return sendJson(res, 404, { error: "web UI disabled" });
-      const identity = await authenticate(req, settings);
+      const identity = await authenticate(req, settings, { host });
       const route = url.pathname.slice("/ui/api/".length);
       if (req.method === "GET" && route === "status") return sendJson(res, 200, deps.runtimeStatus(identity));
       if (req.method === "GET" && route === "audit") return sendJson(res, 200, { entries: deps.recentAudit(identity, 200) });
@@ -322,14 +362,14 @@ export async function startHttpServer(deps: HttpDeps): Promise<http.Server> {
     if (url.pathname !== mcpPath) return sendJson(res, 404, { error: "not_found" });
 
     // --- MCP endpoint ---
-    const identity = await authenticate(req, settings);
+    const identity = await authenticate(req, settings, { host });
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     const body = req.method === "POST" ? await readBody(req) : undefined;
 
     if (sessionId) {
       const sess = sessions.get(sessionId);
       if (!sess) return sendJson(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found (expired or server restarted); re-initialize." }, id: null });
-      if (sess.identity.user !== identity.user || sess.identity.role !== identity.role) {
+      if ((sess.identity.principal ?? sess.identity.user) !== (identity.principal ?? identity.user) || sess.identity.role !== identity.role) {
         throw new HttpError(403, "this session belongs to a different caller");
       }
       // Refresh the bearer token used for On-Behalf-Of exchange.
