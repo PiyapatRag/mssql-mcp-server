@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] — 2026-12-13
+
+2.1.0 was tagged on GitHub and published as a Docker image but never to npm;
+use 2.1.1 instead.
+
 Security fixes from an independent review of 2.1.0, reproduced live against
 SQL Server 2022 with a login that can write (so the database did not mask the
 guard). Offline battery 283/283, live integration test 48/48 (the new cases
@@ -413,7 +418,8 @@ security-validation 117/117, live pentest 59/59, functional e2e 105/105.
 - Lock, blocking, and deadlock monitoring for SQL Server 2019/2022/2025
   (all editions incl. Express) with version/edition detection.
 
-[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.4...v2.1.0
 [2.0.4]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.2...v2.0.3
