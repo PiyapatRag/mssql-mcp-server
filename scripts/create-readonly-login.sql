@@ -4,9 +4,10 @@
    Creates a LEAST-PRIVILEGE, read-only SQL Server login + database user for the
    mssql-mcp-server to connect with.
 
-   This is the PRIMARY enforcement layer. The application-level allow-list in
-   src/index.ts (isReadOnlyQuery) is only defense-in-depth: even if a write
-   statement somehow reached the server, this login cannot execute it.
+   This is the PRIMARY enforcement layer. The server's read-only statement
+   guard (classifyQuery in src/index.ts) and any access policy are
+   defense-in-depth: even if a write statement somehow got past them, this
+   login cannot execute it.
 
    What this grants:
      - db_datareader        : SELECT on all user tables/views
@@ -15,6 +16,12 @@
                               (needed by mssql_get_schema / mssql_get_stored_procedures)
      - VIEW SERVER STATE    : read sys.dm_* DMVs
                               (needed by mssql_monitor_locks / mssql_monitor_usage)
+     - VIEW DATABASE STATE  : database-scoped DMVs and Query Store views
+                              (needed by mssql_query_store, mssql_index_fragmentation)
+     - SHOWPLAN             : compile execution plans WITHOUT running anything
+                              (needed by mssql_explain, write previews, and the
+                              object/column access policy, which verifies each
+                              statement against the optimizer's own plan)
 
      - GRANT EXECUTE        : ONLY on the specific read-only procedures you list
                               in section 3 (matches MSSQL_ALLOWED_PROCEDURES).
@@ -35,7 +42,10 @@
    USAGE
      1. Replace the placeholders below:
           <YourDatabaseName>   -> your database
-          <StrongPasswordHere> -> a strong password (or use Windows/Entra auth)
+          <StrongPasswordHere> -> a strong password
+        For Microsoft Entra ID instead of a SQL login, skip section 1 and in
+        section 2 use:  CREATE USER [app-or-group-name] FROM EXTERNAL PROVIDER;
+        (then grant the same roles/permissions to that user).
      2. Run as an account with sysadmin / securityadmin rights.
      3. Point the MCP server at it via environment variables:
           MSSQL_USER=mcp_readonly
@@ -92,6 +102,18 @@ GO
 -- mssql_get_schema / mssql_get_stored_procedures work. This does NOT grant
 -- EXECUTE on any procedure.
 GRANT VIEW DEFINITION TO [mcp_readonly];
+GO
+
+-- Database-scoped DMVs and Query Store catalog views (mssql_query_store,
+-- mssql_index_fragmentation). Read-only metadata; no table data.
+GRANT VIEW DATABASE STATE TO [mcp_readonly];
+GO
+
+-- Compile (never execute) execution plans: mssql_explain mode "estimated",
+-- write previews, and access-policy verification all use SET SHOWPLAN_XML.
+-- An access policy (policy.deny / denyColumns / allow) REQUIRES this grant:
+-- without it every statement is refused because it cannot be verified.
+GRANT SHOWPLAN TO [mcp_readonly];
 GO
 
 ------------------------------------------------------------------------------

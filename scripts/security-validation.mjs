@@ -81,9 +81,16 @@ const fakeMssql = new Proxy(
   }
 );
 
+// Node built-ins and the server's own sibling modules (./config.js, ./plan.js,
+// ./telemetry.js) load for real; mssql is the fake above; everything else
+// (the MCP SDK, optional drivers) is a dummy.
+const buildRequire = createRequire(new URL("../build/index.js", import.meta.url));
+const PASSTHROUGH = new Set(["fs", "path", "crypto", "async_hooks", "events", "util", "os", "url"]);
 const require = (name) =>
-  name === "fs" || name === "path"
+  PASSTHROUGH.has(name) || name.startsWith("node:")
     ? realRequire(name)
+    : name.startsWith("./")
+    ? buildRequire(name)
     : name === "mssql"
     ? fakeMssql
     : dummy;
@@ -218,7 +225,11 @@ check("schema.table ok", quoteOk("dbo.Orders"), true);
 check("bracketed ok", quoteOk("[dbo].[Order Details]"), true);
 check("injection via semicolon rejected", quoteOk("Orders; DROP TABLE Users--"), false);
 check("injection via quote rejected", quoteOk("Orders' OR '1'='1"), false);
-check("three-part name rejected", quoteOk("server.dbo.Orders"), false);
+check("four-part (linked server) name rejected", quoteOk("server.db.dbo.Orders"), false);
+check("three-part db.schema.table accepted", quoteOk("McpTest.dbo.Orders"), true);
+check("Thai table name accepted", quoteOk("dbo.ลูกค้า"), true);
+check("accented table name accepted", quoteOk("Tablé"), true);
+check("empty part rejected", quoteOk("dbo..Orders"), false);
 
 console.log("\n=== F. Numeric argument validation (coerceInt) ===");
 const RANGE = { min: 1, max: 100, fallback: 10 };
@@ -296,6 +307,86 @@ check("audit timestamps the call", typeof queryEntry?.ts === "string", true);
 check("audited query text is truncated", queryEntry?.query.includes("[+"), true);
 check("audit line is a single line of JSON", queryEntry?.query.includes("\n"), false);
 
+console.log("\n=== J. Unicode identifiers cannot slip writes past the read-only guard ===");
+// Regression for a live bypass: the persistent-table detector used ASCII-only
+// identifier classes, so non-Latin table names were not seen as targets.
+check("SELECT INTO Thai table rejected", classify("SELECT 1 AS a INTO ตารางใหม่"), "rejected");
+check("UPDATE Thai table hidden after DECLARE rejected",
+  classify("DECLARE @x int; UPDATE ลูกค้า SET ชื่อ = N'x' WHERE รหัส = 1; SELECT 1"), "rejected");
+check("INSERT INTO Thai table rejected", classify("INSERT INTO ลูกค้า VALUES (1)"), "rejected");
+check("DELETE FROM accented table rejected", classify("DECLARE @x int; DELETE FROM Tablé; SELECT 1"), "rejected");
+check("CREATE INDEX on bracketed name rejected",
+  classify("CREATE TABLE #t (id int); CREATE INDEX [ix a] ON dbo.Orders (id); SELECT 1"), "rejected");
+check("CREATE INDEX on Thai table rejected",
+  classify("CREATE TABLE #t (id int); CREATE INDEX ix ON ลูกค้า (รหัส); SELECT 1"), "rejected");
+check("DROP TABLE Thai rejected", classify("CREATE TABLE #t (id int); DROP TABLE ลูกค้า"), "rejected");
+check("SELECT INTO Thai #temp still allowed", classify("SELECT 1 AS a INTO #ตาราง"), "read");
+check("CREATE INDEX on #temp still allowed",
+  classify("CREATE TABLE #t (id int); CREATE INDEX ix ON #t (id); SELECT * FROM #t"), "read");
+
+console.log("\n=== K. Showplan parsing (policy enforcement input) ===");
+const plan = buildRequire("./plan.js");
+const xml = `<ShowPlanXML><BatchSequence><Batch><Statements>
+<StmtSimple StatementText="SELECT e.Name FROM hr.Employees e" StatementType="SELECT" StatementSubTreeCost="0.5" StatementEstRows="10">
+<QueryPlan DegreeOfParallelism="1"><RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimateRows="10" EstimatedTotalSubtreeCost="0.5">
+<OutputList><ColumnReference Database="[McpTest]" Schema="[hr]" Table="[Employees]" Alias="[e]" Column="Name" /><ColumnReference Column="Expr1001" /></OutputList>
+<IndexScan><Object Database="[McpTest]" Schema="[hr]" Table="[Employees]" Index="[PK]" /></IndexScan>
+<Object Database="[tempdb]" Schema="[dbo]" Table="[#t____0001]" />
+</RelOp></QueryPlan></StmtSimple>
+<StmtSimple StatementText="SELECT dbo.f(1)"><QueryPlan><RelOp NodeId="1" PhysicalOp="Compute Scalar"><UserDefinedFunction FunctionName="[McpTest].[dbo].[f]" /></RelOp></QueryPlan></StmtSimple>
+</Statements></Batch></BatchSequence></ShowPlanXML>`;
+const refs = plan.extractPlanReferences(xml);
+check("plan: table object extracted", refs.objects.some((o) => o.schema === "hr" && o.table === "Employees" && !o.isTemp), true);
+check("plan: temp object flagged", refs.objects.some((o) => o.isTemp), true);
+check("plan: column extracted", refs.columns.some((c) => c.table === "Employees" && c.column === "Name"), true);
+check("plan: expressions without a table ignored", refs.columns.length, 1);
+check("plan: UDF reported", refs.functions.includes("[McpTest].[dbo].[f]"), true);
+check("plan: statement count", refs.statementCount, 2);
+check("plan: no remote access", refs.remote, false);
+check("plan: remote access detected", plan.extractPlanReferences(`<RelOp PhysicalOp="Remote Query"><RemoteQuery RemoteSource="LNK" /></RelOp>`).remote, true);
+check("plan: bracket unescape", plan.unbracket("[a]]b]"), "a]b");
+const summary = plan.describePlan(xml);
+check("plan summary: statements", summary.statements.length, 2);
+check("plan summary: top operator", summary.operators[0]?.physicalOp, "Clustered Index Scan");
+
+const stmtXml = `<Statements><StmtSimple StatementText="TRUNCATE TABLE dbo.Scratch" StatementType="TRUNCATE TABLE" />
+<StmtSimple StatementText="EXEC dbo.P" StatementType="EXECUTE PROC"><StoredProc><Statements><StmtSimple StatementText="SELECT 1 FROM t" StatementType="SELECT"><QueryPlan><RelOp NodeId="0"/></QueryPlan></StmtSimple></Statements></StoredProc></StmtSimple>
+<StmtCond StatementText="IF EXISTS (SELECT 1 FROM t)" StatementType="COND WITH QUERY"><Condition><QueryPlan/></Condition><Then><Statements><StmtSimple StatementText="SET @x = 1" StatementType="ASSIGN"/></Statements></Then></StmtCond></Statements>`;
+const sr = plan.extractPlanReferences(stmtXml).statements;
+check("plan stmts: DDL has no plan", sr.find((x) => x.type === "TRUNCATE TABLE")?.hasPlan, false);
+check("plan stmts: EXECUTE PROC container has no own plan", sr.find((x) => x.type === "EXECUTE PROC")?.hasPlan, false);
+check("plan stmts: nested proc SELECT has its plan", sr.find((x) => x.type === "SELECT")?.hasPlan, true);
+check("plan stmts: COND WITH QUERY has its plan", sr.find((x) => x.type === "COND WITH QUERY")?.hasPlan, true);
+check("plan stmts: nested ASSIGN without plan", sr.find((x) => x.type === "ASSIGN")?.hasPlan, false);
+check("plan stmts: expanded proc detected", sr.find((x) => x.type === "EXECUTE PROC")?.expanded, true);
+const enc = plan.extractPlanReferences(`<Statements><StmtSimple StatementText="EXEC dbo.Enc" StatementType="EXECUTE PROC"><StoredProc ProcName="dbo.Enc"><Statements></Statements></StoredProc></StmtSimple></Statements>`).statements;
+check("plan stmts: encrypted proc (empty StoredProc) not expanded", enc[0]?.expanded, false);
+const useDb = plan.extractPlanReferences(`<Statements><StmtUseDb StatementText="USE x" StatementType="USE DATABASE" /></Statements>`).statements;
+check("plan stmts: USE statement listed", useDb[0]?.element, "StmtUseDb");
+console.log("\n=== L. Configuration loading ===");
+const cfg = buildRequire("./config.js");
+const cliThrows = (argv) => { try { cfg.parseCli(argv); return false; } catch { return true; } };
+check("--password rejected", cliThrows(["--password", "x"]), true);
+check("--password=x rejected", cliThrows(["--password=x"]), true);
+check("unknown flag rejected", cliThrows(["--bogus"]), true);
+check("--read-only parsed", cfg.parseCli(["--read-only"]).readOnly, true);
+const env = { PW: "s3cret", EMPTY: "" };
+check("${env:X} interpolated", cfg.interpolateSecrets({ a: "p=${env:PW}" }, env, ".").a, "p=s3cret");
+check("${env:X:-d} default used", cfg.interpolateSecrets("${env:NOPE:-fallback}", env, "."), "fallback");
+check("${env:X:-d} default used when empty", cfg.interpolateSecrets("${env:EMPTY:-fb}", env, "."), "fb");
+const interpThrows = (v) => { try { cfg.interpolateSecrets(v, env, "."); return false; } catch { return true; } };
+check("missing env var is an error, not empty", interpThrows("${env:NOPE}"), true);
+check("missing secret file is an error", interpThrows("${file:./does-not-exist.secret}"), true);
+check("${claim:x} left for the HTTP layer", cfg.interpolateSecrets("${claim:tid}", env, "."), "${claim:tid}");
+check("JSONC comments + trailing commas",
+  JSON.stringify(JSON.parse(cfg.stripJsonComments('{ // c\n "a": "http://x", /* b */ "b": [1,], }'))), '{"a":"http://x","b":[1]}');
+const red = cfg.redactSettings({ connections: { d: { auth: { password: "pw", user: "u" }, connectionString: "Server=x;Password=y" } } });
+check("redaction hides password", red.connections.d.auth.password, "***");
+check("redaction hides connection string", red.connections.d.connectionString, "***");
+check("redaction keeps user", red.connections.d.auth.user, "u");
+const loaded = cfg.loadSettings({}, { MSSQL_SERVER: "db\\SQL2022", MSSQL_USER: "u", MSSQL_PASSWORD: "p", MSSQL_DATABASE: "x" });
+check("env yields a default connection", Object.keys(loaded.settings.connections).join(), "default");
+check("connection defaults to read-only", loaded.settings.connections.default.readOnly !== false, true);
 console.log(`\n========== RESULT: ${pass} passed, ${fail} failed ==========`);
 if (failures.length) {
   console.log("Failures:");

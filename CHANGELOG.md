@@ -6,6 +6,122 @@ will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+A large feature release that closes the gaps from the feature-gap review:
+multi-connection, policy-controlled access, execution plans, write
+confirmation, an HTTP transport with authentication, and many new tools.
+Verified with the offline battery (162/162), a live integration test (12/12),
+and live end-to-end batteries against SQL Server 2022 as a least-privilege
+login: tools, policy bypass attempts, RLS, write confirmation, HTTP auth,
+hot reload and the Docker image.
+
+### Security
+
+- **Fixed a read-only guard bypass with non-Latin identifiers.** The
+  persistent-table detector used ASCII-only identifier patterns, so a write to
+  a table whose name uses another script (Thai, accented Latin, CJK, ...) was
+  not recognised as a write. Confirmed live: with a login that can write,
+  `SELECT 1 AS a INTO ตารางใหม่` created a table and
+  `DECLARE @x int; UPDATE ลูกค้า SET ... ; SELECT 1` modified a row in
+  read-only mode. A least-privilege login (the documented primary control)
+  blocked both. The patterns are now Unicode-aware, and regression cases were
+  added to the battery.
+- Correction to the 2.0.4 notes: they said the cleared advisories sit under an
+  HTTP transport "this server does not use (stdio only)". This release adds an
+  optional Streamable HTTP transport, so the SDK floor (`^1.32.2`) now also
+  protects that code path.
+- New controls, each tested live (see Added): object/column access policies
+  verified against the compiled plan, which fail closed; session context for
+  Row-Level Security; write confirmation; HTTP authentication with Host/Origin
+  checks and per-session identity binding.
+- Found and fixed during this work, before release:
+  - Dry runs and actual plans could be escaped with an embedded `COMMIT`, or
+    by a trigger running `WHILE @@TRANCOUNT > 0 COMMIT`. They now refuse
+    transaction-control statements. On write-enabled connections they also
+    refuse `EXEC`, non-DML statements, other databases, and tables with
+    triggers. They run one transaction level deeper and verify `@@TRANCOUNT`.
+  - DDL (`TRUNCATE`, `DROP`, `ALTER`, `CREATE INDEX`, ...) carries no objects in
+    the showplan and passed the policy check. Statements without a verifiable
+    plan are now refused while a policy is active.
+  - Pooled connections could carry one caller's session context into another
+    caller's request. Pools are now keyed per session-context key set.
+  - `allowedDatabases` limited only the `database` argument; free SQL could
+    use three-part names or `USE`. Statements are now verified against the
+    plan's databases.
+  - Encrypted procedures were accepted under a policy without their bodies
+    being verified. Procedures whose bodies are not in the plan are now
+    refused.
+
+### Added
+
+- **Parameterized queries:** a `parameters` argument on `mssql_query`,
+  `mssql_explain`, jobs and exports, sent as real SQL parameters with inferred
+  or explicit types.
+- **Execution plans:** `mssql_explain` (estimated, or actual inside a
+  rolled-back transaction) with costliest operators, estimated vs actual rows,
+  warnings and missing-index `CREATE INDEX` suggestions.
+- **Stored procedures:** `mssql_execute_procedure` with typed input and `OUTPUT`
+  parameters, all result sets and the return value.
+- **Several connections and databases:** named connections in a config file, a
+  `connection` and a `database` argument on every tool, `allowedDatabases`,
+  three-part `db.schema.table` names, and `mssql_list_connections`.
+- **Access control:** object/column policies (`allow`, `deny`, `denyColumns`),
+  roles that can only narrow access, tool enable/disable filters, and
+  `sessionContext` (including `${claim:...}`) for Row-Level Security, with
+  [scripts/row-level-security-example.sql](scripts/row-level-security-example.sql).
+- **Write confirmation** (`writeConfirmation: token | elicit`): a preview plus
+  a single-use token bound to the statement, or an MCP elicitation prompt;
+  `preview` and `dryRun`; rows affected reported for writes.
+- **Authentication and connectivity:** Microsoft Entra ID (password, token,
+  default, interactive, device code, managed identity, service principal,
+  on-behalf-of), Windows integrated (optional `msnodesqlv8`), connection
+  strings, named instances, `ApplicationIntent=ReadOnly`, multi-subnet
+  failover, and SSH tunnels (optional `ssh2`). Connection strings and named
+  instance parsing were tested live; Entra ID, Windows integrated and SSH
+  were not tested here (no tenant, domain or bastion available).
+- **Configuration:** a JSONC config file with `${env:}` / `${file:}` secrets,
+  `*_FILE` variables, a CLI (`--config`, `--check-config`, `--print-config`,
+  `--watch-config`, `--role`, ...; `--password` refused), hot reload with
+  `list_changed` notifications, and named custom tools.
+- **HTTP transport:** Streamable HTTP with bearer tokens or JWT (JWKS or HS256,
+  issuer/audience/scopes, role mapping), RFC 9728 protected-resource
+  metadata, a refusal to serve without authentication off loopback, a web UI
+  (`/ui`), Prometheus `/metrics` and `/healthz`.
+- **New tools:** `mssql_query_store`, `mssql_search_objects`,
+  `mssql_get_constraints`, `mssql_profile_table`, `mssql_export_query`,
+  background jobs (`mssql_job_start/status/cancel/list`), plus MCP
+  **resources**, **prompts** and server **instructions**.
+- **Output:** CSV format, multiple result sets.
+- **Operations:** a rotating audit file, connection/database/role/user in
+  audit entries, optional OpenTelemetry spans, cancellation of SQL when the
+  client cancels a call, a Dockerfile (non-root) with a GHCR publish workflow,
+  and a live SQL Server integration test in CI. The Docker publish workflow and
+  the CI integration job have not run on GitHub yet; both were exercised
+  locally.
+
+### Fixed
+
+- `mssql_get_stored_procedures` truncated definitions at 4,000 characters; it
+  now returns them in full.
+- Table names in non-Latin scripts were rejected as "Invalid identifier".
+- `mssql_get_deadlocks` and `mssql_monitor_usage` have Azure SQL Database
+  code paths (database-scoped XE, `sys.dm_db_resource_stats`); not yet
+  tested against Azure.
+- `mssql_get_schema`, `mssql_list_tables`, `mssql_get_views` and
+  `mssql_monitor_locks` gained limits; names are passed as `nvarchar`;
+  schema-qualified names resolve correctly in `mssql_get_relationships`.
+
+### Changed
+
+- The `README` now describes only implemented behaviour: parameterized
+  queries, plans and Entra ID are real features; no environment variable is
+  "required"; and the full always-blocked list is shown.
+- `scripts/create-readonly-login.sql` grants `SHOWPLAN` and
+  `VIEW DATABASE STATE`, documents Entra ID users, and no longer names a
+  removed function.
+- New dependencies: `@azure/identity`, `jose`, `@opentelemetry/api`.
+
 ## [2.0.4] — 2026-12-13
 
 Dependency-refresh release. No source changes. Retested on the upgraded tree:

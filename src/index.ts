@@ -4,12 +4,34 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ListToolsRequestSchema,
+  ReadResourceRequestSchema,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import sql from "mssql";
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
+import { AsyncLocalStorage } from "async_hooks";
+import {
+  type AuthType,
+  type CliOptions,
+  type ConnectionSettings,
+  type CustomToolSettings,
+  type PolicySettings,
+  type ServerSettings,
+  type WriteConfirmation,
+  HELP_TEXT,
+  loadSettings,
+  parseCli,
+  redactSettings,
+} from "./config.js";
+import { describePlan, extractPlanReferences, type PlanReferences, type PlanSummary } from "./plan.js";
+import { recordAuditMetric, recordToolCall, startToolSpan } from "./telemetry.js";
 
 // ---------------------------------------------------------------------------
 // .env loading (no external dependency)
@@ -22,18 +44,19 @@ import * as path from "path";
 // Variables already present in process.env are NEVER overridden, so the JSON
 // config's "env" block still takes precedence when both are set.
 // ---------------------------------------------------------------------------
-function loadEnvFile(): void {
-  const candidates = [
-    process.env.MSSQL_ENV_FILE,
-    path.join(process.cwd(), ".env"),
-    path.join(__dirname, "..", ".env"),
-  ].filter((p): p is string => !!p);
+function loadEnvFile(explicitFile?: string): void {
+  const candidates = explicitFile
+    ? [explicitFile]
+    : [process.env.MSSQL_ENV_FILE, path.join(process.cwd(), ".env"), path.join(__dirname, "..", ".env")].filter(
+        (p): p is string => !!p
+      );
 
   for (const file of candidates) {
     let raw: string;
     try {
       raw = fs.readFileSync(file, "utf8");
-    } catch {
+    } catch (err) {
+      if (explicitFile) throw new Error(`--env-file '${file}' could not be read: ${(err as Error).message}`);
       continue; // not found — try the next candidate
     }
 
@@ -67,82 +90,321 @@ function loadEnvFile(): void {
 loadEnvFile();
 
 // ---------------------------------------------------------------------------
-// Server mode
+// Runtime settings
 //
-// MSSQL_READ_ONLY (default: true) controls whether mssql_query may modify data.
-//   true  -> allow-list validation: only SELECT / WITH / safe DECLARE batches /
-//            whitelisted read-only EXEC are accepted (current behavior).
-//   false -> INSERT / UPDATE / DELETE / DDL are permitted, but clearly
-//            dangerous server-level statements are still blocked (see
-//            containsDangerousStatement below).
+// Settings come from (highest precedence first) CLI flags, an optional JSON
+// config file, and the MSSQL_* environment — see src/config.ts. Without a
+// config file the server behaves exactly as 2.x: one connection named
+// "default" built from MSSQL_*.
+//
+// READ_ONLY below is only the legacy env default. Each connection carries its
+// own mode (connection.readOnly, narrowed further by the caller's role), and
+// every guard decision reads the mode of the connection the current call is
+// using — see currentProfile().
 // ---------------------------------------------------------------------------
 const READ_ONLY = (process.env.MSSQL_READ_ONLY ?? "true").trim().toLowerCase() !== "false";
 
-// SQL Server configuration from environment.
-// If MSSQL_DOMAIN is set, Windows (NTLM) authentication is used with the
-// given domain + MSSQL_USER + MSSQL_PASSWORD; otherwise SQL authentication.
-const config: sql.config = {
-  server: process.env.MSSQL_SERVER || "localhost",
-  database: process.env.MSSQL_DATABASE || "",
-  port: parseInt(process.env.MSSQL_PORT || "1433"),
-  ...(process.env.MSSQL_DOMAIN
-    ? {
-        authentication: {
-          type: "ntlm" as const,
-          options: {
-            domain: process.env.MSSQL_DOMAIN,
-            userName: process.env.MSSQL_USER || "",
-            password: process.env.MSSQL_PASSWORD || "",
-          },
-        },
-      }
-    : {
-        user: process.env.MSSQL_USER || "",
-        password: process.env.MSSQL_PASSWORD || "",
-      }),
-  options: {
-    // Encrypt by default (opt OUT, not in) so credentials and query results
-    // aren't sent in cleartext when someone skips setting this. Only a literal
-    // "false" disables it — for local dev against an instance with no TLS cert.
-    encrypt: process.env.MSSQL_ENCRYPT !== "false",
-    // Certificate validation stays ON unless explicitly disabled — trusting an
-    // unvalidated cert defeats the point of enabling encryption in the first
-    // place (opens a MITM path), so this is opt-in, not opt-out.
-    trustServerCertificate: process.env.MSSQL_TRUST_CERT === "true",
-    requestTimeout: parseInt(process.env.MSSQL_REQUEST_TIMEOUT || "30000"),
-  },
-  pool: {
-    max: parseInt(process.env.MSSQL_POOL_MAX || "10"),
-    min: 0,
-    idleTimeoutMillis: 30000,
-  },
-};
+let SETTINGS: ServerSettings | null = null;
+let SETTINGS_SOURCE: { configPath: string | null; cli: CliOptions } = { configPath: null, cli: {} };
 
-// Connection pool
-let pool: sql.ConnectionPool | null = null;
+function settings(): ServerSettings {
+  if (!SETTINGS) {
+    const loaded = loadSettings({}, process.env);
+    SETTINGS = loaded.settings;
+    for (const w of loaded.warnings) console.error(`[mssql-mcp] WARNING: ${w}`);
+  }
+  return SETTINGS;
+}
+
+function connectionNames(): string[] {
+  return Object.keys(settings().connections ?? {});
+}
+
+// ---------------------------------------------------------------------------
+// Per-call context
+//
+// Every tool call runs inside an AsyncLocalStorage context that names the
+// connection profile, database, caller identity and cancellation signal. The
+// pool lookup (getPool), the guard (readOnly / allowed procedures / policy)
+// and the audit trail all read it, so a handler never has to thread a
+// connection argument through by hand — and can never accidentally use a
+// different connection than the one the guard checked.
+// ---------------------------------------------------------------------------
+interface Identity {
+  role: string | null;
+  user: string | null;
+  claims?: Record<string, unknown>;
+  /** Raw bearer token, kept only for Entra On-Behalf-Of exchange. */
+  token?: string;
+  transport: "stdio" | "http";
+}
+
+interface CompiledPattern {
+  db: string | null;
+  schema: string | null;
+  table: string | null;
+  column: string | null;
+  source: string;
+}
+
+interface CompiledPolicy {
+  /** Every list must match (connection allow-list AND role allow-list). Empty = no allow restriction. */
+  allowLists: CompiledPattern[][];
+  deny: CompiledPattern[];
+  denyColumns: CompiledPattern[];
+  allowSystemObjects: boolean;
+}
+
+interface Profile {
+  name: string;
+  conn: ConnectionSettings;
+  readOnly: boolean;
+  allowedProcedures: Set<string>;
+  allowedDatabases: string[] | null;
+  policy: CompiledPolicy | null;
+  sessionContext: Record<string, string | number | boolean> | null;
+  writeConfirmation: WriteConfirmation;
+  /** Distinguishes pools: connection name, plus the user for On-Behalf-Of. */
+  poolKey: string;
+}
+
+interface CallContext {
+  profile: Profile;
+  database: string | null;
+  identity: Identity;
+  signal?: AbortSignal;
+  server?: Server;
+  toolName?: string;
+}
+
+const callContext = new AsyncLocalStorage<CallContext>();
+
+const STDIO_IDENTITY: Identity = { role: null, user: null, transport: "stdio" };
+
+function currentCtx(): CallContext {
+  const ctx = callContext.getStore();
+  if (ctx) return ctx;
+  const identity = { ...STDIO_IDENTITY, role: settings().role ?? null };
+  return { profile: resolveProfile(settings().defaultConnection ?? "default", identity), database: null, identity };
+}
+
+function currentProfile(): Profile {
+  return currentCtx().profile;
+}
+
+function isReadOnly(): boolean {
+  return currentProfile().readOnly;
+}
+
+// --- Object-policy patterns ---------------------------------------------------
+// "db.schema.table", "schema.table", "schema.*", "*.table", "table" for
+// objects; one more part for columns ("schema.table.column", "*.Ssn").
+// Matching is case-insensitive; '*' matches any one part.
+function compilePattern(source: string, kind: "object" | "column"): CompiledPattern {
+  const parts = source.split(".").map((p) => p.trim().replace(/^\[|\]$/g, ""));
+  const max = kind === "object" ? 3 : 4;
+  if (parts.length === 0 || parts.length > max || parts.some((p) => p === "")) {
+    throw new Error(`Invalid ${kind} pattern '${source}'.`);
+  }
+  const norm = (p: string | undefined) => (p === undefined || p === "*" ? null : p.toLowerCase());
+  if (kind === "column") {
+    const column = parts.pop()!;
+    const [a, b, c] = parts;
+    const table = parts.length === 0 ? undefined : parts.length === 1 ? a : parts.length === 2 ? b : c;
+    const schema = parts.length === 2 ? a : parts.length === 3 ? b : undefined;
+    const db = parts.length === 3 ? a : undefined;
+    return { db: norm(db), schema: norm(schema), table: norm(table), column: norm(column), source };
+  }
+  const [a, b, c] = parts;
+  if (parts.length === 1) return { db: null, schema: null, table: norm(a), column: null, source };
+  if (parts.length === 2) return { db: null, schema: norm(a), table: norm(b), column: null, source };
+  return { db: norm(a), schema: norm(b), table: norm(c), column: null, source };
+}
+
+function compilePolicy(p: PolicySettings | undefined | null): CompiledPolicy | null {
+  if (!p) return null;
+  const allow = p.allow && p.allow.length > 0 ? p.allow.map((s) => compilePattern(s, "object")) : null;
+  const deny = (p.deny ?? []).map((s) => compilePattern(s, "object"));
+  const denyColumns = (p.denyColumns ?? []).map((s) => compilePattern(s, "column"));
+  if (!allow && deny.length === 0 && denyColumns.length === 0) return null;
+  return { allowLists: allow ? [allow] : [], deny, denyColumns, allowSystemObjects: p.allowSystemObjects !== false };
+}
+
+// A role can only narrow a connection: deny lists union, and every allow-list
+// (the connection's and the role's) must match an object independently.
+function mergePolicies(a: CompiledPolicy | null, b: CompiledPolicy | null): CompiledPolicy | null {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    allowLists: [...a.allowLists, ...b.allowLists],
+    deny: [...a.deny, ...b.deny],
+    denyColumns: [...a.denyColumns, ...b.denyColumns],
+    allowSystemObjects: a.allowSystemObjects && b.allowSystemObjects,
+  };
+}
+
+function intersect(a: string[] | null, b: string[] | undefined): string[] | null {
+  if (!b || b.length === 0) return a;
+  if (!a) return [...b];
+  const lb = new Set(b.map((x) => x.toLowerCase()));
+  return a.filter((x) => lb.has(x.toLowerCase()));
+}
+
+// ${claim:name} in role/connection session-context values is filled from the
+// HTTP caller's verified token claims — the hook that ties native SQL Server
+// Row-Level Security to the authenticated MCP user.
+function resolveSessionContext(
+  values: Record<string, string | number | boolean> | undefined,
+  identity: Identity
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(values ?? {})) {
+    if (typeof v === "string" && /\$\{claim:[^}]+\}/.test(v)) {
+      const whole = /^\$\{claim:([^}]+)\}$/.exec(v);
+      if (whole) {
+        const claim = identity.claims?.[whole[1]];
+        if (claim === undefined || claim === null) {
+          throw new Error(`Session context '${k}' needs token claim '${whole[1]}', which the caller's token does not carry.`);
+        }
+        out[k] = typeof claim === "number" || typeof claim === "boolean" ? claim : String(claim);
+      } else {
+        out[k] = v.replace(/\$\{claim:([^}]+)\}/g, (_m, name: string) => {
+          const claim = identity.claims?.[name];
+          if (claim === undefined || claim === null) {
+            throw new Error(`Session context '${k}' needs token claim '${name}', which the caller's token does not carry.`);
+          }
+          return String(claim);
+        });
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+const PROFILE_CACHE = new Map<string, Profile>();
+
+// Session context lives on the physical connection and survives its return to
+// the pool. Every request of a profile with a session context re-sets ALL of
+// its keys, so connections are only shared between profiles that set the same
+// key set; profiles without a session context get pools of their own and can
+// never inherit another caller's values (for example another tenant's id that
+// a Row-Level Security policy reads).
+function poolKeyFor(connectionName: string, oboUser: string, sessionContext: Record<string, unknown>): string {
+  const keys = Object.keys(sessionContext).sort();
+  const ctxPart = keys.length > 0 ? `#ctx:${crypto.createHash("sha256").update(JSON.stringify(keys)).digest("hex").slice(0, 12)}` : "";
+  return `${connectionName}${oboUser ? `#obo:${oboUser}` : ""}${ctxPart}`;
+}
+
+function resolveProfile(connectionName: string, identity: Identity): Profile {
+  const s = settings();
+  const conn = (s.connections ?? {})[connectionName];
+  if (!conn) {
+    throw new Error(`Unknown connection '${connectionName}'. Available: ${connectionNames().join(", ")}.`);
+  }
+  const role = identity.role ? (s.roles ?? {})[identity.role] : undefined;
+  if (identity.role && !role) throw new Error(`Unknown role '${identity.role}'.`);
+  if (role?.connections && !role.connections.includes(connectionName)) {
+    throw new Error(`Role '${identity.role}' may not use connection '${connectionName}'.`);
+  }
+  const oboUser = conn.auth?.type === "entra-obo" ? identity.user ?? "anonymous" : "";
+  const hasClaims = /\$\{claim:/.test(JSON.stringify({ a: conn.sessionContext ?? {}, b: role?.sessionContext ?? {} }));
+  const cacheKey = `${connectionName}|${identity.role ?? ""}|${oboUser}|${hasClaims ? identity.user ?? "" : ""}`;
+  const cached = PROFILE_CACHE.get(cacheKey);
+  if (cached && !hasClaims) return cached;
+
+  const sessionContext = {
+    ...resolveSessionContext(conn.sessionContext, identity),
+    ...resolveSessionContext(role?.sessionContext, identity),
+  };
+  const profile: Profile = {
+    name: connectionName,
+    conn,
+    readOnly: conn.readOnly !== false || role?.readOnly === true,
+    allowedProcedures: new Set((conn.allowedProcedures ?? []).map(normalizeProcName)),
+    allowedDatabases: intersect(conn.allowedDatabases && conn.allowedDatabases.length > 0 ? [...conn.allowedDatabases] : null, role?.allowedDatabases),
+    policy: mergePolicies(compilePolicy(conn.policy), compilePolicy(role?.policy)),
+    sessionContext: Object.keys(sessionContext).length > 0 ? sessionContext : null,
+    writeConfirmation: conn.writeConfirmation ?? "off",
+    poolKey: poolKeyFor(connectionName, oboUser, sessionContext),
+  };
+  if (!hasClaims) PROFILE_CACHE.set(cacheKey, profile);
+  return profile;
+}
 
 // ---------------------------------------------------------------------------
 // Audit logging
 //
 // Every tool invocation is logged to STDERR as a single JSON line. stdout is
 // the MCP transport and must never be written to; stderr is what the MCP
-// client captures into its server log, so that is the audit sink.
+// client captures into its server log, so that is the audit sink. Optionally
+// (audit.file / MSSQL_AUDIT_FILE / --audit-file) the same lines are also
+// appended to a file the server owns, with size-based rotation, so the trail
+// survives the client discarding its log.
 //
 // Query text is truncated and can be disabled entirely (MSSQL_AUDIT_LOG=false)
 // because a query may embed sensitive literals in its WHERE clause.
 // ---------------------------------------------------------------------------
 const AUDIT_LOG = (process.env.MSSQL_AUDIT_LOG ?? "true").trim().toLowerCase() !== "false";
 const AUDIT_QUERY_MAX_CHARS = 500;
+const RECENT_AUDIT: Array<Record<string, unknown>> = [];
+const RECENT_AUDIT_MAX = 200;
 
 function truncateForLog(text: string, max = AUDIT_QUERY_MAX_CHARS): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   return oneLine.length > max ? `${oneLine.slice(0, max)}…[+${oneLine.length - max} chars]` : oneLine;
 }
 
-function auditLog(entry: Record<string, unknown>): void {
-  if (!AUDIT_LOG) return;
+function rotateAuditFile(file: string, maxFiles: number): void {
+  for (let i = maxFiles - 1; i >= 1; i--) {
+    const from = `${file}.${i}`;
+    if (fs.existsSync(from)) fs.renameSync(from, `${file}.${i + 1}`);
+  }
+  fs.renameSync(file, `${file}.1`);
+}
+
+function writeAuditFile(line: string): void {
+  const audit = settings().audit ?? {};
+  if (!audit.file) return;
   try {
-    console.error(`[mssql-mcp][audit] ${JSON.stringify({ ts: new Date().toISOString(), ...entry })}`);
+    const max = audit.maxBytes ?? 10 * 1024 * 1024;
+    try {
+      if (fs.statSync(audit.file).size + line.length > max) rotateAuditFile(audit.file, audit.maxFiles ?? 5);
+    } catch {
+      // file does not exist yet
+    }
+    fs.appendFileSync(audit.file, line + "\n", { encoding: "utf8", mode: 0o600 });
+  } catch (err) {
+    console.error(`[mssql-mcp] audit file write failed: ${(err as Error).message}`);
+  }
+}
+
+function auditLog(entry: Record<string, unknown>): void {
+  const audit = SETTINGS?.audit;
+  const enabled = audit ? audit.enabled !== false : AUDIT_LOG;
+  if (!enabled) return;
+  try {
+    const ctx = callContext.getStore();
+    const full: Record<string, unknown> = {
+      ts: new Date().toISOString(),
+      ...entry,
+      ...(ctx
+        ? {
+            connection: ctx.profile.name,
+            ...(ctx.database ? { database: ctx.database } : {}),
+            ...(ctx.identity.role ? { role: ctx.identity.role } : {}),
+            ...(ctx.identity.user ? { user: ctx.identity.user } : {}),
+          }
+        : {}),
+    };
+    if (audit?.logQueryText === false && "query" in full) full.query = "[redacted]";
+    const line = JSON.stringify(full);
+    console.error(`[mssql-mcp][audit] ${line}`);
+    writeAuditFile(line);
+    RECENT_AUDIT.push(full);
+    if (RECENT_AUDIT.length > RECENT_AUDIT_MAX) RECENT_AUDIT.shift();
+    recordAuditMetric(full);
   } catch {
     // Logging must never be the reason a request fails.
   }
@@ -162,7 +424,7 @@ const ERROR_MESSAGE_MAX_CHARS = 300;
 
 function describeError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  if (VERBOSE_ERRORS) return raw;
+  if (SETTINGS?.verboseErrors ?? VERBOSE_ERRORS) return raw;
 
   const firstLine = raw.split(/\r?\n/)[0].trim();
   const clipped =
@@ -383,22 +645,36 @@ function writesToPersistentTable(sqlText: string): boolean {
 
   // Write/DDL statements whose single target must be a LOCAL #temp table or
   // @table variable (##global counts as persistent — see isTemporaryTarget).
+  //
+  // The target character class is UNICODE-aware (\p{L} letters, \p{M}
+  // combining marks, \p{N} digits). SQL Server accepts unbracketed regular
+  // identifiers in any script — `UPDATE ลูกค้า SET …`, `SELECT 1 INTO Tablé` —
+  // and an ASCII-only class failed to match them at all, so the write was never
+  // seen. Confirmed live before the fix: in read-only mode
+  // `SELECT 1 AS a INTO ตารางใหม่` created a persistent table and
+  // `DECLARE @x int; UPDATE ลูกค้า SET …` modified a row (only the database
+  // login's own permissions stopped it). Thai needs \p{M}: the vowel in ลู is a
+  // combining mark, not a letter.
+  const T = String.raw`(\[?[@#]{0,2}[\p{L}\p{M}\p{N}_$.\[\]]+)`;
+  const KW = String.raw`(?<![A-Z0-9_])`;
   const targetedWrites = [
     // INSERT INTO <target> / INSERT <target>
-    /(?<![A-Z0-9_])INSERT\s+(?:INTO\s+)?(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}INSERT\s+(?:INTO\s+)?${T}`, "giu"),
     // UPDATE <target>
-    /(?<![A-Z0-9_])UPDATE\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}UPDATE\s+${T}`, "giu"),
     // DELETE FROM <target>  /  DELETE <target>
-    /(?<![A-Z0-9_])DELETE\s+(?:FROM\s+)?(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}DELETE\s+(?:FROM\s+)?${T}`, "giu"),
     // SELECT ... INTO <target>  (the INTO target is what gets created/written)
-    /(?<![A-Z0-9_])INTO\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}INTO\s+${T}`, "giu"),
     // CREATE TABLE <target>  (allowed only for #local temp tables)
-    /(?<![A-Z0-9_])CREATE\s+TABLE\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
-    // CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED] INDEX <name> ON <target>
-    /(?<![A-Z0-9_])CREATE\s+(?:UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+)?INDEX\s+\[?[A-Za-z0-9_]+\]?\s+ON\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}CREATE\s+TABLE\s+${T}`, "giu"),
+    // CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED|COLUMNSTORE|XML|SPATIAL…] INDEX <name> ON <target>
+    // The index name may be bracketed with spaces or be non-ASCII, so match
+    // lazily up to the first ON rather than trying to parse the name.
+    new RegExp(String.raw`${KW}CREATE\s+[^;]*?INDEX\s+(?:\[[^\]]*\]|\S+)\s+ON\s+${T}`, "giu"),
     // TRUNCATE TABLE <target> / ALTER TABLE <target>
-    /(?<![A-Z0-9_])TRUNCATE\s+TABLE\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
-    /(?<![A-Z0-9_])ALTER\s+TABLE\s+(\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi,
+    new RegExp(String.raw`${KW}TRUNCATE\s+TABLE\s+${T}`, "giu"),
+    new RegExp(String.raw`${KW}ALTER\s+TABLE\s+${T}`, "giu"),
   ];
 
   for (const re of targetedWrites) {
@@ -411,8 +687,11 @@ function writesToPersistentTable(sqlText: string): boolean {
   }
 
   // DROP TABLE accepts a comma-separated list — every name must be temporary.
-  const dropRe =
-    /(?<![A-Z0-9_])DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+\]?\s*,\s*)*\[?[@#]{0,2}[A-Za-z0-9_.\[\]]+)/gi;
+  const N = String.raw`\[?[@#]{0,2}[\p{L}\p{M}\p{N}_$.\[\]]+`;
+  const dropRe = new RegExp(
+    String.raw`${KW}DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:${N}\]?\s*,\s*)*${N})`,
+    "giu"
+  );
   let dm: RegExpExecArray | null;
   while ((dm = dropRe.exec(normalized)) !== null) {
     for (const name of dm[1].split(",")) {
@@ -597,71 +876,426 @@ function classifyQuery(query: string): QueryClassification {
   return { kind: "read" };
 }
 
-// Initialize connection pool
+// ---------------------------------------------------------------------------
+// Driver configuration
+//
+// Builds the mssql/tedious config for a connection profile and database:
+// connection string parsing, named instances, every supported auth type, the
+// read-replica (ApplicationIntent) switch, and an optional SSH tunnel.
+// ---------------------------------------------------------------------------
+
+// Connection-string "Authentication=" values → our auth types. mssql's
+// parseConnectionString does not translate these, so they are mapped here.
+const CONNECTION_STRING_AUTH: Record<string, AuthType> = {
+  "sqlpassword": "sql",
+  "activedirectorypassword": "entra-password",
+  "activedirectorydefault": "entra-default",
+  "activedirectoryinteractive": "entra-interactive",
+  "activedirectorydevicecodeflow": "entra-device-code",
+  "activedirectorymanagedidentity": "entra-managed-identity",
+  "activedirectorymsi": "entra-managed-identity",
+  "activedirectoryserviceprincipal": "entra-service-principal",
+  "activedirectoryintegrated": "windows",
+};
+
+interface BuiltConfig {
+  config: sql.config;
+  driver: "tedious" | "msnodesqlv8";
+  cleanup: (() => Promise<void>) | null;
+}
+
+function splitServerAndInstance(server: string | undefined): { host?: string; instance?: string } {
+  if (!server) return {};
+  const m = /^([^\\]+)\\(.+)$/.exec(server);
+  return m ? { host: m[1], instance: m[2] } : { host: server };
+}
+
+async function loadAzureIdentity() {
+  try {
+    return await import("@azure/identity");
+  } catch (err) {
+    throw new Error(`Entra ID authentication needs the @azure/identity package: ${(err as Error).message}`);
+  }
+}
+
+// The default-connection Entra credentials are reused across pools so an
+// interactive / device-code sign-in happens once per process, not per pool.
+const CREDENTIAL_CACHE = new Map<string, unknown>();
+
+async function buildAuthentication(
+  conn: ConnectionSettings,
+  identity: Identity
+): Promise<{ partial: Partial<sql.config>; driver: "tedious" | "msnodesqlv8" }> {
+  const auth = conn.auth ?? (conn.user || conn.password ? { type: "sql" as const, user: conn.user, password: conn.password, domain: conn.domain } : undefined);
+  if (!auth) return { partial: {}, driver: "tedious" };
+  const user = auth.user ?? conn.user ?? "";
+  const password = auth.password ?? conn.password ?? "";
+  const cacheKey = JSON.stringify([auth.type, auth.tenantId, auth.clientId, auth.user]);
+
+  switch (auth.type) {
+    case "sql":
+      return { partial: { user, password }, driver: "tedious" };
+    case "ntlm":
+      return {
+        partial: { authentication: { type: "ntlm", options: { domain: auth.domain ?? conn.domain ?? "", userName: user, password } } as never },
+        driver: "tedious",
+      };
+    case "windows":
+      // tedious cannot do SSPI/Kerberos. The optional msnodesqlv8 driver (a
+      // native ODBC binding) can: it signs in as the account running this
+      // process, with no password anywhere. Windows-only in practice.
+      return { partial: { options: { trustedConnection: true } } as never, driver: "msnodesqlv8" };
+    case "entra-password":
+      if (!auth.clientId || !auth.tenantId) throw new Error("entra-password needs auth.clientId and auth.tenantId (MSSQL_CLIENT_ID / MSSQL_TENANT_ID).");
+      return {
+        partial: { authentication: { type: "azure-active-directory-password", options: { userName: user, password, clientId: auth.clientId, tenantId: auth.tenantId } } as never },
+        driver: "tedious",
+      };
+    case "entra-token": {
+      if (!auth.token) throw new Error("entra-token needs an access token (auth.token / MSSQL_ACCESS_TOKEN / MSSQL_ACCESS_TOKEN_FILE).");
+      return { partial: { authentication: { type: "azure-active-directory-access-token", options: { token: auth.token } } as never }, driver: "tedious" };
+    }
+    case "entra-obo": {
+      const obo = settings().http?.auth?.obo;
+      if (identity.transport !== "http" || !identity.token) {
+        throw new Error("entra-obo connections can only be used over the HTTP transport by a caller with a bearer token.");
+      }
+      if (!obo) throw new Error("entra-obo needs http.auth.obo { tenantId, clientId, clientSecret | certificatePath }.");
+      const azure = await loadAzureIdentity();
+      const credential = obo.clientSecret
+        ? new azure.OnBehalfOfCredential({ tenantId: obo.tenantId, clientId: obo.clientId, clientSecret: obo.clientSecret, userAssertionToken: identity.token })
+        : new azure.OnBehalfOfCredential({ tenantId: obo.tenantId, clientId: obo.clientId, certificatePath: obo.certificatePath ?? "", userAssertionToken: identity.token });
+      return { partial: { authentication: { type: "token-credential", options: { credential } } as never }, driver: "tedious" };
+    }
+    default: {
+      // Token-credential based Entra flows via @azure/identity.
+      let credential = CREDENTIAL_CACHE.get(cacheKey);
+      if (!credential) {
+        const azure = await loadAzureIdentity();
+        switch (auth.type) {
+          case "entra-default":
+            credential = new azure.DefaultAzureCredential(auth.clientId ? { managedIdentityClientId: auth.clientId } : {});
+            break;
+          case "entra-interactive":
+            credential = new azure.InteractiveBrowserCredential({ tenantId: auth.tenantId, clientId: auth.clientId ?? "04b07795-8ddb-461a-bbee-02f9e1bf7b46" });
+            break;
+          case "entra-device-code":
+            credential = new azure.DeviceCodeCredential({
+              tenantId: auth.tenantId,
+              clientId: auth.clientId,
+              // stdout is the MCP transport; the sign-in prompt must go to stderr.
+              userPromptCallback: (info) => console.error(`[mssql-mcp] Entra sign-in required: ${info.message}`),
+            });
+            break;
+          case "entra-managed-identity":
+            credential = auth.clientId ? new azure.ManagedIdentityCredential({ clientId: auth.clientId }) : new azure.ManagedIdentityCredential();
+            break;
+          case "entra-service-principal":
+            if (!auth.tenantId || !auth.clientId) throw new Error("entra-service-principal needs auth.tenantId and auth.clientId.");
+            if (auth.clientSecret) credential = new azure.ClientSecretCredential(auth.tenantId, auth.clientId, auth.clientSecret);
+            else if (auth.certificatePath) credential = new azure.ClientCertificateCredential(auth.tenantId, auth.clientId, { certificatePath: auth.certificatePath });
+            else throw new Error("entra-service-principal needs auth.clientSecret (MSSQL_CLIENT_SECRET) or auth.certificatePath.");
+            break;
+          default:
+            throw new Error(`Unsupported auth type '${(auth as { type: string }).type}'.`);
+        }
+        CREDENTIAL_CACHE.set(cacheKey, credential);
+      }
+      return { partial: { authentication: { type: "token-credential", options: { credential } } as never }, driver: "tedious" };
+    }
+  }
+}
+
+async function buildSqlConfig(profile: Profile, database: string | null, identity: Identity, poolMax?: number): Promise<BuiltConfig> {
+  const conn: ConnectionSettings = { ...profile.conn };
+
+  // Connection string first; explicit settings override it.
+  let fromString: Partial<sql.config> & { options?: Record<string, unknown> } = {};
+  if (conn.connectionString) {
+    const authMatch = /(?:^|;)\s*Authentication\s*=\s*([^;]+)/i.exec(conn.connectionString);
+    const cleaned = conn.connectionString.replace(/(?:^|;)\s*Authentication\s*=\s*[^;]+/i, "");
+    fromString = sql.ConnectionPool.parseConnectionString(cleaned) as typeof fromString;
+    delete (fromString as Record<string, unknown>).authentication_type;
+    if (authMatch && !conn.auth) {
+      const mapped = CONNECTION_STRING_AUTH[authMatch[1].replace(/[\s_-]/g, "").toLowerCase()];
+      if (!mapped) throw new Error(`Connection string Authentication='${authMatch[1].trim()}' is not supported.`);
+      conn.auth = { type: mapped, user: (fromString as { user?: string }).user, password: (fromString as { password?: string }).password };
+      if (mapped !== "sql") {
+        delete (fromString as Record<string, unknown>).user;
+        delete (fromString as Record<string, unknown>).password;
+      }
+    } else if (!conn.auth && ((fromString as { user?: string }).user || (fromString as { password?: string }).password)) {
+      conn.auth = { type: "sql", user: (fromString as { user?: string }).user, password: (fromString as { password?: string }).password };
+    }
+  }
+
+  const { host, instance: instFromServer } = splitServerAndInstance(conn.server);
+  const instanceName = conn.instance ?? instFromServer ?? (fromString.options?.instanceName as string | undefined);
+  let server = host ?? (fromString.server as string | undefined) ?? "localhost";
+  let port = conn.port ?? (fromString.port as number | undefined);
+  // tedious treats port and instanceName as mutually exclusive: a named
+  // instance is resolved through SQL Browser (UDP 1434) unless a port is pinned.
+  const useInstance = instanceName && conn.port === undefined;
+  if (!useInstance && port === undefined) port = 1433;
+
+  let cleanup: (() => Promise<void>) | null = null;
+  if (conn.ssh) {
+    const { openSshTunnel } = await import("./ssh.js");
+    if (useInstance) throw new Error("SSH tunnelling needs a fixed port; set 'port' instead of a named instance.");
+    const tunnel = await openSshTunnel(conn.ssh, server, port ?? 1433);
+    server = "127.0.0.1";
+    port = tunnel.port;
+    cleanup = tunnel.close;
+  }
+
+  const { partial: authPartial, driver } = await buildAuthentication(conn, identity);
+  const stringOptions = { ...(fromString.options ?? {}) };
+  delete stringOptions.instanceName;
+
+  const config: sql.config = {
+    ...fromString,
+    ...authPartial,
+    server,
+    ...(port !== undefined && !useInstance ? { port } : {}),
+    database: database ?? conn.database ?? (fromString.database as string | undefined) ?? "",
+    ...(driver === "msnodesqlv8" ? { driver: "msnodesqlv8" } : {}),
+    options: {
+      ...stringOptions,
+      ...((authPartial as { options?: Record<string, unknown> }).options ?? {}),
+      // Encrypt by default (opt OUT, not in) so credentials and query results
+      // aren't sent in cleartext when someone skips setting this.
+      encrypt: conn.encrypt ?? (stringOptions.encrypt as boolean | undefined) ?? true,
+      // Certificate validation stays ON unless explicitly disabled — trusting an
+      // unvalidated cert defeats the point of enabling encryption (MITM path).
+      trustServerCertificate: conn.trustServerCertificate ?? (stringOptions.trustServerCertificate as boolean | undefined) ?? false,
+      requestTimeout: conn.requestTimeout ?? 30000,
+      ...(conn.connectTimeout ? { connectTimeout: conn.connectTimeout } : {}),
+      ...(useInstance ? { instanceName } : {}),
+      // Route to a readable secondary of an Availability Group (or Azure
+      // read scale-out) — keeps analytical load off the primary.
+      ...(conn.applicationIntent ? { readOnlyIntent: conn.applicationIntent === "ReadOnly" } : {}),
+      ...(conn.multiSubnetFailover !== undefined ? { multiSubnetFailover: conn.multiSubnetFailover } : {}),
+      appName: conn.appName ?? "mssql-mcp-server",
+    },
+    pool: {
+      max: poolMax ?? conn.poolMax ?? 10,
+      min: 0,
+      idleTimeoutMillis: 30000,
+    },
+  };
+  return { config, driver, cleanup };
+}
+
+// ---------------------------------------------------------------------------
+// Connection pools
+//
+// One pool per (connection profile, database, purpose). "main" pools serve
+// ordinary queries; "diag" pools (max 1 connection) are reserved for
+// execution-plan capture, so a connection left in SHOWPLAN mode by a failure
+// can never be handed to an ordinary query.
 //
 // A ConnectionPool is an EventEmitter: when a pooled connection drops (SQL
 // Server restarts, a failover, an idle socket reset, a network blip) it emits
 // 'error'. An 'error' event with no listener is re-thrown as an uncaught
-// exception, which would take the whole MCP server process down and force the
-// user to restart their MCP client. So the pool always gets an error listener,
-// and a pool that has failed is discarded so the next tool call reconnects
-// instead of reusing a dead one.
-let poolPromise: Promise<sql.ConnectionPool> | null = null;
-
-function discardPool(reason: string, current: sql.ConnectionPool | null): void {
-  // Only discard if this is still the pool in use — a late event from an
-  // already-replaced pool must not throw away a healthy new one.
-  if (current !== null && pool !== current) return;
-  pool = null;
-  poolPromise = null;
-  console.error(`[mssql-mcp] connection pool discarded (${reason}); next call will reconnect`);
+// exception, which would take the whole MCP server process down. So every
+// pool gets an error listener, and a pool that has failed is discarded so the
+// next tool call reconnects instead of reusing a dead one.
+// ---------------------------------------------------------------------------
+interface PoolEntry {
+  pool: sql.ConnectionPool | null;
+  promise: Promise<sql.ConnectionPool> | null;
+  cleanup: (() => Promise<void>) | null;
+  lastUsed: number;
 }
 
-async function getPool(): Promise<sql.ConnectionPool> {
-  if (pool && pool.connected) return pool;
-  if (pool && !pool.connecting) discardPool("pool no longer connected", pool);
+const POOLS = new Map<string, PoolEntry>();
+const MAX_POOLS = 32;
 
+function discardPool(key: string, reason: string, current: sql.ConnectionPool | null): void {
+  const entry = POOLS.get(key);
+  // Only discard if this is still the pool in use — a late event from an
+  // already-replaced pool must not throw away a healthy new one.
+  if (!entry || (current !== null && entry.pool !== current)) return;
+  POOLS.delete(key);
+  const cleanup = entry.cleanup;
+  if (entry.pool) entry.pool.close().catch(() => {});
+  if (cleanup) cleanup().catch(() => {});
+  console.error(`[mssql-mcp] connection pool '${key}' discarded (${reason}); next call will reconnect`);
+}
+
+async function evictIdlePools(): Promise<void> {
+  if (POOLS.size <= MAX_POOLS) return;
+  const oldest = [...POOLS.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
+  if (oldest) discardPool(oldest[0], "evicted (too many open pools)", null);
+}
+
+async function getPoolFor(profile: Profile, database: string | null, kind: "main" | "diag", identity: Identity): Promise<sql.ConnectionPool> {
+  const key = `${profile.poolKey}|${database ?? ""}|${kind}`;
+  let entry = POOLS.get(key);
+  if (entry?.pool && entry.pool.connected) {
+    entry.lastUsed = Date.now();
+    return entry.pool;
+  }
+  if (entry?.pool && !entry.pool.connecting) {
+    discardPool(key, "pool no longer connected", entry.pool);
+    entry = undefined;
+  }
+  if (!entry) {
+    entry = { pool: null, promise: null, cleanup: null, lastUsed: Date.now() };
+    POOLS.set(key, entry);
+  }
   // Collapse concurrent first calls onto a single connect attempt.
-  if (!poolPromise) {
-    poolPromise = (async () => {
-      const created = new sql.ConnectionPool(config);
+  if (!entry.promise) {
+    const e = entry;
+    e.promise = (async () => {
+      const built = await buildSqlConfig(profile, database, identity, kind === "diag" ? 1 : undefined);
+      e.cleanup = built.cleanup;
+      const PoolClass: typeof sql.ConnectionPool =
+        built.driver === "msnodesqlv8" ? loadMsnodesqlv8().ConnectionPool : sql.ConnectionPool;
+      const created = new PoolClass(built.config);
       created.on("error", (err) => {
         console.error(`[mssql-mcp] connection pool error: ${err instanceof Error ? err.message : String(err)}`);
-        discardPool("pool error", created);
+        discardPool(key, "pool error", created);
       });
       await created.connect();
-      pool = created;
+      e.pool = created;
       return created;
-    })().catch((err) => {
+    })().catch(async (err) => {
       // A failed connect must not be cached, or every later call fails too.
-      pool = null;
-      poolPromise = null;
+      if (POOLS.get(key) === e) POOLS.delete(key);
+      if (e.cleanup) await e.cleanup().catch(() => {});
       throw err;
     });
+    void evictIdlePools();
   }
-  return poolPromise;
+  return entry.promise!;
+}
+
+function loadMsnodesqlv8(): typeof sql {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("mssql/msnodesqlv8");
+  } catch (err) {
+    throw new Error(
+      "Windows integrated authentication (auth.type 'windows') needs the optional native driver: " +
+        "run `npm install msnodesqlv8` next to this server, and install the Microsoft ODBC Driver 18 for SQL Server. " +
+        `(${(err as Error).message})`
+    );
+  }
+}
+
+async function closeAllPools(): Promise<void> {
+  const entries = [...POOLS.values()];
+  POOLS.clear();
+  await Promise.all(
+    entries.map(async (e) => {
+      if (e.pool) await e.pool.close().catch(() => {});
+      if (e.cleanup) await e.cleanup().catch(() => {});
+    })
+  );
+}
+
+// Session context values are inlined as properly escaped literals (rather than
+// parameters) so the same prefix works for both query() and batch().
+function sqlLiteral(v: string | number | boolean): string {
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error("Session context numbers must be finite.");
+    return String(v);
+  }
+  return `N'${v.replace(/'/g, "''")}'`;
+}
+
+function sessionContextPrefix(values: Record<string, string | number | boolean> | null): string {
+  if (!values) return "";
+  return Object.entries(values)
+    .map(([k, v]) => {
+      if (k.length === 0 || k.length > 128) throw new Error(`Session context key '${k}' must be 1–128 characters.`);
+      return `EXEC sys.sp_set_session_context @key = N'${k.replace(/'/g, "''")}', @value = ${sqlLiteral(v)};\n`;
+    })
+    .join("");
+}
+
+// Batches that must be the first statement of their batch; prefixing them
+// would make SQL Server reject them. They define objects rather than read
+// rows, so no session context is needed for them.
+const MUST_BE_FIRST_IN_BATCH = /^\s*(?:CREATE|ALTER|CREATE\s+OR\s+ALTER)\s+(?:VIEW|PROC(?:EDURE)?|FUNCTION|TRIGGER|SCHEMA|DEFAULT|RULE)\b/i;
+
+// Every request handed out for the current call:
+//   - is prefixed with sp_set_session_context for the profile's session
+//     context (the hook native Row-Level Security policies read), and
+//   - is cancelled on the server when the MCP client cancels the call.
+function instrumentRequest(req: sql.Request, ctx: CallContext): sql.Request {
+  const prefix = sessionContextPrefix(ctx.profile.sessionContext);
+  if (prefix) {
+    const wrap = (fn: (text: string) => unknown) => (text: string) =>
+      fn(typeof text === "string" && !MUST_BE_FIRST_IN_BATCH.test(stripCommentsOnly(text)) ? prefix + text : text);
+    const r = req as unknown as Record<string, unknown>;
+    r.query = wrap((req.query as (t: string) => unknown).bind(req));
+    r.batch = wrap((req.batch as (t: string) => unknown).bind(req));
+  }
+  const signal = ctx.signal;
+  if (signal) {
+    if (signal.aborted) req.cancel();
+    else signal.addEventListener("abort", () => req.cancel(), { once: true });
+  }
+  return req;
+}
+
+function instrumentPool(pool: sql.ConnectionPool, ctx: CallContext): sql.ConnectionPool {
+  if (!ctx.profile.sessionContext && !ctx.signal) return pool;
+  return new Proxy(pool, {
+    get(target, prop) {
+      if (prop === "request") return () => instrumentRequest(target.request(), ctx);
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+// The pool for the current call's connection and database.
+async function getPool(): Promise<sql.ConnectionPool> {
+  const ctx = currentCtx();
+  const pool = await getPoolFor(ctx.profile, ctx.database, "main", ctx.identity);
+  return instrumentPool(pool, ctx);
+}
+
+async function getDiagPool(): Promise<sql.ConnectionPool> {
+  const ctx = currentCtx();
+  return getPoolFor(ctx.profile, ctx.database, "diag", ctx.identity);
 }
 
 // Typed interfaces for tool arguments
+type FormatArg = "json" | "markdown" | "csv";
+
 interface QueryArgs {
   query: string;
   maxRows?: number;
   offset?: number;
-  response_format?: "json" | "markdown";
+  parameters?: Record<string, unknown>;
+  preview?: boolean;
+  dryRun?: boolean;
+  confirmationToken?: string;
+  response_format?: FormatArg;
 }
 
 interface SchemaArgs {
   tableName?: string;
-  response_format?: "json" | "markdown";
+  schemaName?: string;
+  limit?: number;
+  response_format?: FormatArg;
 }
 
 interface StoredProcedureArgs {
   procedureName?: string;
-  response_format?: "json" | "markdown";
+  includeDefinition?: boolean;
+  limit?: number;
+  response_format?: FormatArg;
 }
 
 interface MonitorLocksArgs {
-  response_format?: "json" | "markdown";
+  limit?: number;
+  response_format?: FormatArg;
 }
 
 interface MonitorUsageArgs {
@@ -674,28 +1308,31 @@ interface TestConnectionArgs {
 }
 
 interface ListDatabasesArgs {
-  response_format?: "json" | "markdown";
+  response_format?: FormatArg;
 }
 
 interface ListTablesArgs {
   schemaName?: string;
-  response_format?: "json" | "markdown";
+  limit?: number;
+  response_format?: FormatArg;
 }
 
 interface SampleDataArgs {
   tableName: string;
   rows?: number;
-  response_format?: "json" | "markdown";
+  response_format?: FormatArg;
 }
 
 interface GetRelationshipsArgs {
   tableName?: string;
-  response_format?: "json" | "markdown";
+  response_format?: FormatArg;
 }
 
 interface GetViewsArgs {
   viewName?: string;
-  response_format?: "json" | "markdown";
+  includeDefinition?: boolean;
+  limit?: number;
+  response_format?: FormatArg;
 }
 
 interface SearchDefinitionsArgs {
@@ -739,544 +1376,508 @@ interface GetDeadlocksArgs {
   response_format?: "json" | "markdown";
 }
 
-// Define available tools
-const TOOLS: Tool[] = [
-  {
-    name: "mssql_query",
-    description: READ_ONLY
-      ? "Execute a read-only SQL query against the MS SQL Server database. Accepts: a single SELECT / WITH...SELECT; a multi-statement batch led by DECLARE, INSERT, or CREATE TABLE # that writes ONLY to session-local #temp tables or @table variables (global ##temp is never allowed); or EXEC of a whitelisted stored procedure whose definition does not write to a persistent table. Writes to real tables, DDL on persistent objects, dynamic SQL, EXEC inside batches, and DBCC are blocked (server runs with MSSQL_READ_ONLY=true). Returns results as JSON or Markdown."
-      : "Execute a SQL query against the MS SQL Server database. The server runs in WRITE mode (MSSQL_READ_ONLY=false): SELECT, INSERT, UPDATE, DELETE, and DDL are permitted, but server-level administrative statements (xp_cmdshell, sp_configure, DROP/ALTER DATABASE, RESTORE, login/permission changes, SHUTDOWN, KILL, OPENROWSET) are always blocked. Returns results as JSON or Markdown.",
+// ---------------------------------------------------------------------------
+// Tool definitions
+//
+// Built per caller: descriptions and annotations reflect the mode of the
+// caller's default connection, the connection list reflects what the caller's
+// role may use, and disabled tools are omitted (and refused at call time).
+// ---------------------------------------------------------------------------
+interface ToolView {
+  readOnly: boolean;
+  anyWritable: boolean;
+  connections: string[];
+  allowedDatabases: string[] | null;
+  exportEnabled: boolean;
+}
+
+type JsonSchema = Record<string, unknown>;
+
+const FORMAT_MD_JSON: JsonSchema = {
+  type: "string",
+  enum: ["json", "markdown"],
+  description: "Response format: 'json' (machine-readable) or 'markdown' (human-readable).",
+};
+const FORMAT_ALL: JsonSchema = {
+  type: "string",
+  enum: ["json", "markdown", "csv"],
+  description: "Response format: 'json', 'markdown' or 'csv'.",
+};
+const PARAMETERS_SCHEMA: JsonSchema = {
+  type: "object",
+  description:
+    "Values for @parameters used in the SQL, sent as real SQL parameters (never spliced into the text). " +
+    'Map name (without @) to a value, or to {"value": ..., "type": "int|bigint|decimal|float|bit|nvarchar|varchar|date|datetime2|datetimeoffset|time|uniqueidentifier|varbinary"}. ' +
+    'Example: {"customerId": 42, "since": {"value": "2026-01-01", "type": "date"}}.',
+  additionalProperties: true,
+};
+
+function scopedProps(view: ToolView): Record<string, JsonSchema> {
+  const props: Record<string, JsonSchema> = {};
+  if (view.connections.length > 1) {
+    props.connection = {
+      type: "string",
+      enum: view.connections,
+      description: `Named connection to use (default: ${view.connections[0]}). Use mssql_list_connections for details.`,
+    };
+  }
+  props.database = {
+    type: "string",
+    description:
+      "Database to run against instead of the connection's default database" +
+      (view.allowedDatabases ? ` (allowed: ${view.allowedDatabases.join(", ")})` : "") +
+      ".",
+  };
+  return props;
+}
+
+function tool(
+  view: ToolView,
+  name: string,
+  description: string,
+  properties: Record<string, JsonSchema>,
+  required: string[] = [],
+  opts: { readOnly?: boolean; destructive?: boolean; idempotent?: boolean; scoped?: boolean; title?: string } = {}
+): Tool {
+  const readOnly = opts.readOnly ?? true;
+  return {
+    name,
+    ...(opts.title ? { title: opts.title } : {}),
+    description,
     inputSchema: {
       type: "object",
-      properties: {
+      properties: { ...properties, ...(opts.scoped === false ? {} : scopedProps(view)) },
+      ...(required.length > 0 ? { required } : {}),
+    },
+    annotations: {
+      readOnlyHint: readOnly,
+      destructiveHint: opts.destructive ?? !readOnly,
+      idempotentHint: opts.idempotent ?? readOnly,
+      openWorldHint: false,
+    },
+  } as Tool;
+}
+
+function buildToolDefinitions(view: ToolView): Tool[] {
+  const ro = view.readOnly;
+  const tools: Tool[] = [
+    tool(
+      view,
+      "mssql_query",
+      ro
+        ? "Execute a read-only SQL query. Accepts: a single SELECT / WITH...SELECT; a batch led by DECLARE, INSERT, or CREATE TABLE # that writes ONLY to session-local #temp tables or @table variables; or EXEC of an allow-listed stored procedure that does not write to a persistent table. Use 'parameters' for values instead of string literals. Results are paged (maxRows/offset); JSON, Markdown or CSV."
+        : "Execute a SQL query. This connection is in WRITE mode: SELECT, INSERT, UPDATE, DELETE and DDL are permitted, but server-level administrative statements (xp_cmdshell, sp_configure, DROP/ALTER DATABASE, RESTORE, BACKUP, login/permission changes, SHUTDOWN, KILL, OPENROWSET, dynamic SQL) are always blocked. Writes may require confirmation (a preview plus confirmationToken, or a prompt to the user). Use 'parameters' for values. Reports rows affected.",
+      {
         query: {
           type: "string",
-          description: READ_ONLY
-            ? "The SQL to execute. Must be read-only: a SELECT/WITH query, a DECLARE batch using only #temp/@table targets, or EXEC of an allowed read-only stored procedure."
+          description: ro
+            ? "The SQL to execute. Must be read-only."
             : "The SQL to execute. Data modification and DDL are allowed; server-level administrative statements are blocked.",
         },
-        maxRows: {
-          type: "number",
-          description: "Maximum number of rows to return per page (default: 100, max: 1000)",
-          default: 100,
-        },
-        offset: {
-          type: "number",
-          description: "Row offset for pagination (default: 0)",
-          default: 0,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format: 'json' for machine-readable, 'markdown' for human-readable (default: json)",
-          default: "json",
-        },
+        parameters: PARAMETERS_SCHEMA,
+        maxRows: { type: "number", description: "Rows per page (default 100, max 1000).", default: 100 },
+        offset: { type: "number", description: "Row offset into the first result set for paging (default 0).", default: 0 },
+        ...(view.anyWritable
+          ? {
+              preview: { type: "boolean", description: "Write mode: show what a write would do (statements, target tables, estimated rows) without executing it." },
+              dryRun: { type: "boolean", description: "With preview or confirmation: also run the write inside a transaction that is rolled back, to report exact rows affected." },
+              confirmationToken: { type: "string", description: "Token from a previous write preview, to execute that exact statement." },
+            }
+          : {}),
+        response_format: { ...FORMAT_ALL, default: "json" },
       },
-      required: ["query"],
-    },
-    annotations: {
-      readOnlyHint: READ_ONLY,
-      destructiveHint: !READ_ONLY,
-      idempotentHint: READ_ONLY,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_get_schema",
-    description:
-      "Get database schema information including tables, columns, data types, primary keys, and foreign keys. Optionally filter by table name.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tableName: {
-          type: "string",
+      ["query"],
+      { readOnly: ro, destructive: !ro, idempotent: ro }
+    ),
+    tool(
+      view,
+      "mssql_explain",
+      "Show the execution plan of a statement: 'estimated' (compiled, nothing executed) or 'actual' (executed inside a transaction that is always rolled back, with real row counts). Summarizes statements, costliest operators, estimate-vs-actual misestimates, missing-index suggestions and plan warnings. The statement must pass the same guard as mssql_query. Needs the SHOWPLAN permission.",
+      {
+        query: { type: "string", description: "The statement to explain." },
+        parameters: PARAMETERS_SCHEMA,
+        mode: { type: "string", enum: ["estimated", "actual"], default: "estimated", description: "estimated (default) or actual." },
+        includeXml: { type: "boolean", description: "Also return the raw showplan XML (large)." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      },
+      ["query"]
+    ),
+    tool(
+      view,
+      "mssql_execute_procedure",
+      ro
+        ? "Execute an allow-listed, read-only stored procedure with typed parameters and OUTPUT parameters; returns every result set, the return value and output values. The procedure must be in the connection's allowedProcedures and its definition must not write to persistent tables."
+        : "Execute a stored procedure with typed parameters and OUTPUT parameters; returns every result set, the return value and output values. Subject to the connection's allowedProcedures (if set) and write confirmation.",
+      {
+        procedure: { type: "string", description: "Procedure name: 'proc', 'schema.proc' or 'database.schema.proc'." },
+        parameters: {
+          ...PARAMETERS_SCHEMA,
           description:
-            "Optional: specific table name to get schema for. If not provided, returns all tables.",
+            (PARAMETERS_SCHEMA.description as string) + ' Mark output parameters with {"type": "int", "output": true}.',
         },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format: 'json' for machine-readable, 'markdown' for human-readable (default: markdown)",
-          default: "markdown",
-        },
+        maxRows: { type: "number", description: "Rows returned per result set (default 100, max 1000).", default: 100 },
+        ...(view.anyWritable ? { confirmationToken: { type: "string", description: "Token from a previous preview (write mode)." } } : {}),
+        response_format: { ...FORMAT_MD_JSON, default: "json" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_get_stored_procedures",
-    description:
-      "List stored procedures in the database with their definitions and parameters. Optionally filter by procedure name.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        procedureName: {
-          type: "string",
-          description:
-            "Optional: specific procedure name to get details for. If not provided, returns all procedures.",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format: 'json' for machine-readable, 'markdown' for human-readable (default: markdown)",
-          default: "markdown",
-        },
+      ["procedure"],
+      { readOnly: ro, destructive: !ro, idempotent: false }
+    ),
+    tool(
+      view,
+      "mssql_get_schema",
+      "Columns, data types, defaults, primary and foreign keys of base tables. Filter by tableName ('Table', 'schema.Table' or 'db.schema.Table') or schemaName; capped at 'limit' tables.",
+      {
+        tableName: { type: "string", description: "Table to describe." },
+        schemaName: { type: "string", description: "Only tables in this schema." },
+        limit: { type: "number", description: "Maximum tables (default 50, max 500).", default: 50 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_get_stored_procedures",
+      "Stored procedures with their parameters. Full definitions (not truncated) are included when procedureName is given or includeDefinition is true.",
+      {
+        procedureName: { type: "string", description: "Procedure name ('proc' or 'schema.proc')." },
+        includeDefinition: { type: "boolean", description: "Include the source (default: only when procedureName is given)." },
+        limit: { type: "number", description: "Maximum procedures (default 50, max 500).", default: 50 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_monitor_locks",
+      "Current locks held/requested by user sessions (sys.dm_tran_locks), longest waits first, capped at 'limit' rows. Needs VIEW SERVER STATE.",
+      {
+        limit: { type: "number", description: "Maximum rows (default 200, max 5000).", default: 200 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_monitor_usage",
+      "Resource usage: active sessions/requests, blocked sessions, buffer-cache usage per database (or Azure SQL Database resource stats), and top queries by CPU. Needs VIEW SERVER STATE (VIEW DATABASE STATE on Azure SQL Database).",
+      {
+        topQueries: { type: "number", description: "Number of top queries (default 10, max 100).", default: 10 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_test_connection",
+      "Test connectivity: server name, version, edition (with engine limits), current database, login, and this connection's mode.",
+      { response_format: { ...FORMAT_MD_JSON, default: "markdown" } }
+    ),
+    tool(
+      view,
+      "mssql_list_connections",
+      "List the named connections this caller may use, with their mode (read-only/write), default database, allowed databases, and whether an access policy or write confirmation applies. Never shows credentials.",
+      { response_format: { ...FORMAT_MD_JSON, default: "markdown" } },
+      [],
+      { scoped: false }
+    ),
+    tool(
+      view,
+      "mssql_list_databases",
+      "Databases on the server with state, recovery model and compatibility level (filtered to the connection's allowed databases, if configured).",
+      { response_format: { ...FORMAT_ALL, default: "markdown" } }
+    ),
+    tool(
+      view,
+      "mssql_list_tables",
+      "Tables with row counts and size, optionally filtered by schema.",
+      {
+        schemaName: { type: "string", description: "Only tables in this schema." },
+        limit: { type: "number", description: "Maximum tables (default 500, max 5000).", default: 500 },
+        response_format: { ...FORMAT_ALL, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_sample_data",
+      "Preview the first N rows of a table. Accepts 'Table', 'schema.Table' or 'database.schema.Table' (Unicode names such as Thai are supported).",
+      {
+        tableName: { type: "string", description: "Table to sample." },
+        rows: { type: "number", description: "Rows to return (default 10, max 100).", default: 10 },
+        response_format: { ...FORMAT_ALL, default: "markdown" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_monitor_locks",
-    description:
-      "Monitor database locks, blocking sessions, and potential deadlocks. Shows lock types, resources, and wait times.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format: 'json' for machine-readable, 'markdown' for human-readable (default: markdown)",
-          default: "markdown",
+      ["tableName"]
+    ),
+    tool(
+      view,
+      "mssql_get_relationships",
+      "Foreign-key relationships (from_table.column → to_table.column) with referential actions; optionally for one table.",
+      {
+        tableName: { type: "string", description: "Only relationships involving this table ('Table' or 'schema.Table')." },
+        response_format: { ...FORMAT_ALL, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_get_constraints",
+      "Primary key, unique, foreign key, CHECK and DEFAULT constraints with their columns and definitions; flags disabled / not-trusted constraints.",
+      {
+        tableName: { type: "string", description: "Only this table ('Table' or 'schema.Table')." },
+        types: {
+          type: "array",
+          items: { type: "string", enum: ["primary_key", "unique", "foreign_key", "check", "default"] },
+          description: "Constraint kinds to include (default: all).",
         },
+        response_format: { ...FORMAT_ALL, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_get_views",
+      "Views with their SQL definitions, capped at 'limit'.",
+      {
+        viewName: { type: "string", description: "View name ('view' or 'schema.view')." },
+        includeDefinition: { type: "boolean", description: "Include the SQL definition (default true)." },
+        limit: { type: "number", description: "Maximum views (default 50, max 500).", default: 50 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_search_objects",
+      "Find tables, views, procedures, functions, triggers, synonyms, sequences and columns by NAME (substring, or wildcards * and ?).",
+      {
+        pattern: { type: "string", description: "Name fragment, or a wildcard pattern like 'cust*' or '*_id'." },
+        types: {
+          type: "array",
+          items: { type: "string", enum: Object.keys(OBJECT_TYPE_CODES) },
+          description: "Object kinds to search (default: all).",
+        },
+        schemaName: { type: "string", description: "Only this schema." },
+        includeColumns: { type: "boolean", description: "Also match column names (default true)." },
+        limit: { type: "number", description: "Maximum matches (default 100, max 1000).", default: 100 },
+        response_format: { ...FORMAT_ALL, default: "markdown" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_monitor_usage",
-    description:
-      "Get database resource usage statistics including CPU, memory, active sessions, and top resource-consuming queries.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        topQueries: {
-          type: "number",
-          description: "Number of top CPU-consuming queries to return (default: 10)",
-          default: 10,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format: 'json' for machine-readable, 'markdown' for human-readable (default: markdown)",
-          default: "markdown",
-        },
+      ["pattern"]
+    ),
+    tool(
+      view,
+      "mssql_search_definitions",
+      "Search the SQL source of procedures, functions, views and triggers for a literal text (e.g. a column or table name).",
+      {
+        searchText: { type: "string", description: "Text to find in object definitions." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_test_connection",
-    description:
-      "Test database connectivity and return server information: version, edition, current database, login, and server mode (read-only or write).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
+      ["searchText"]
+    ),
+    tool(
+      view,
+      "mssql_profile_table",
+      "Profile a table's columns: null %, distinct count, min/max, average and stdev (numeric), average/max length (text), and the most frequent values. Use sampleRows on large tables.",
+      {
+        tableName: { type: "string", description: "Table to profile." },
+        columns: { type: "array", items: { type: "string" }, description: "Only these columns (default: all, up to 60)." },
+        sampleRows: { type: "number", description: "Profile only the first N rows (bounds the cost on large tables)." },
+        topValues: { type: "number", description: "Most frequent values per column (0–10, default 3; first 20 columns).", default: 3 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_list_databases",
-    description:
-      "List all databases on the SQL Server instance with state, recovery model, compatibility level, and creation date.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
+      ["tableName"]
+    ),
+    tool(
+      view,
+      "mssql_analyze_indexes",
+      "Index usage statistics (seeks/scans/lookups/updates) and the optimizer's missing-index suggestions for the current database.",
+      {
+        tableName: { type: "string", description: "Only indexes on this table." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_analyze_storage",
+      "Largest tables by size and the database's data/log files.",
+      {
+        topTables: { type: "number", description: "Number of tables (default 20, max 200).", default: 20 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_index_fragmentation",
+      "Index fragmentation with REBUILD/REORGANIZE recommendations and ready-to-run maintenance statements (ONLINE where the edition supports it). Does not execute anything.",
+      {
+        tableName: { type: "string", description: "Only this table." },
+        minPageCount: { type: "number", description: "Ignore indexes smaller than this many pages (default 100).", default: 100 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_top_queries",
+      "Most expensive cached queries (sys.dm_exec_query_stats) by cpu, duration, reads, writes, memory or executions.",
+      {
+        metric: { type: "string", enum: ["cpu", "duration", "reads", "writes", "memory", "executions"], default: "cpu", description: "Ranking metric." },
+        top: { type: "number", description: "Number of queries (default 10, max 50).", default: 10 },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_query_store",
+      "Query Store analysis (survives restarts and plan-cache eviction): 'status', 'top' queries by metric over the last N hours, 'regressed' queries (recent vs previous window), 'plan_history' for a query, and 'forced_plans'. Read-only.",
+      {
+        mode: { type: "string", enum: ["status", "top", "regressed", "plan_history", "forced_plans"], default: "top", description: "Analysis to run." },
+        metric: { type: "string", enum: [...QS_METRICS.keys()], default: "duration", description: "Ranking metric for 'top'." },
+        hours: { type: "number", description: "Time window in hours (default 24).", default: 24 },
+        top: { type: "number", description: "Rows to return (default 10, max 100).", default: 10 },
+        queryId: { type: "number", description: "Query Store query_id (for plan_history)." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_performance_health",
+      "Health check: top waits (benign waits filtered), memory and workload counters, and rule-based recommendations.",
+      { response_format: { ...FORMAT_MD_JSON, default: "markdown" } }
+    ),
+    tool(
+      view,
+      "mssql_find_blocking",
+      "Live blocking chains (blocked ← blocker) and lead blockers, including idle sessions holding open transactions, with the SQL of both sides.",
+      { response_format: { ...FORMAT_MD_JSON, default: "markdown" } }
+    ),
+    tool(
+      view,
+      "mssql_get_deadlocks",
+      "Recent deadlocks with victim, processes and their SQL: from the system_health session (ring buffer or event files) on SQL Server, or from database-scoped Extended Events sessions on Azure SQL Database.",
+      {
+        maxEvents: { type: "number", description: "Maximum deadlocks (default 5, max 25).", default: 5 },
+        source: { type: "string", enum: ["ring_buffer", "file"], default: "ring_buffer", description: "system_health ring buffer (recent) or event files (longer history)." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
+    ),
+    tool(
+      view,
+      "mssql_job_start",
+      "Start a long read-only query in the background and return a job id immediately. Poll with mssql_job_status, cancel with mssql_job_cancel. Results (up to the job row limit) are kept for an hour.",
+      { query: { type: "string", description: "Read-only SQL to run." }, parameters: PARAMETERS_SCHEMA },
+      ["query"]
+    ),
+    tool(
+      view,
+      "mssql_job_status",
+      "Status of a background job; when finished, returns a page of its rows.",
+      {
+        jobId: { type: "string", description: "Job id from mssql_job_start." },
+        offset: { type: "number", description: "Row offset (default 0)." },
+        maxRows: { type: "number", description: "Rows per page (default 100, max 1000)." },
+        response_format: { ...FORMAT_ALL, default: "json" },
       },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_list_tables",
-    description:
-      "List tables in the current database with schema, row count, and size in MB. Optionally filter by schema name.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        schemaName: {
-          type: "string",
-          description: "Optional: filter tables by schema (e.g. 'dbo'). Default: all schemas.",
+      ["jobId"],
+      { scoped: false }
+    ),
+    tool(view, "mssql_job_cancel", "Cancel a running background job (the query is cancelled on the server).", { jobId: { type: "string", description: "Job id." } }, ["jobId"], {
+      scoped: false,
+      readOnly: true,
+      idempotent: true,
+    }),
+    tool(view, "mssql_job_list", "List this caller's background jobs.", {}, [], { scoped: false }),
+  ];
+
+  if (view.exportEnabled) {
+    tools.push(
+      tool(
+        view,
+        "mssql_export_query",
+        "Run a read query and stream the full result set to a CSV, JSON or JSON-lines file in the server's export directory (not returned in the response). Returns the file path, row count and size.",
+        {
+          query: { type: "string", description: "SQL whose first result set is exported." },
+          parameters: PARAMETERS_SCHEMA,
+          fileName: { type: "string", description: "Plain file name (no directories); the extension is added if missing." },
+          format: { type: "string", enum: ["csv", "json", "jsonl"], default: "csv", description: "File format." },
+          overwrite: { type: "boolean", description: "Replace an existing file (default false)." },
         },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_sample_data",
-    description:
-      "Retrieve sample rows from a table (default 10, max 100). Safe way to preview data without writing SQL. Accepts 'table' or 'schema.table'.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tableName: {
-          type: "string",
-          description: "Table name, optionally schema-qualified (e.g. 'Orders' or 'dbo.Orders').",
-        },
-        rows: {
-          type: "number",
-          description: "Number of rows to sample (default: 10, max: 100)",
-          default: 10,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-      required: ["tableName"],
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_get_relationships",
-    description:
-      "Get foreign key relationships between tables: constraint name, from/to table and column, and delete/update actions. Optionally filter by table name (matches either side).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tableName: {
-          type: "string",
-          description: "Optional: only show relationships involving this table.",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_get_views",
-    description:
-      "List views in the database with their full SQL definitions. Optionally filter by view name to get a single view's definition.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        viewName: {
-          type: "string",
-          description: "Optional: specific view name to get the definition for.",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_search_definitions",
-    description:
-      "Search the SQL source code of all stored procedures, views, functions, and triggers for a text fragment (e.g. a table name or business term). Useful for impact analysis and legacy code exploration.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        searchText: {
-          type: "string",
-          description: "Text to search for inside object definitions (literal substring, case-insensitive).",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-      required: ["searchText"],
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_analyze_indexes",
-    description:
-      "Analyze index usage (seeks/scans/lookups/updates per index) and list potentially missing indexes suggested by the query optimizer. Optionally filter usage stats by table name.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tableName: {
-          type: "string",
-          description: "Optional: only show index usage for this table.",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_analyze_storage",
-    description:
-      "Analyze storage: largest tables by size (row count, total/used MB) and database file sizes. Useful for capacity planning and finding space hogs.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        topTables: {
-          type: "number",
-          description: "Number of largest tables to return (default: 20)",
-          default: 20,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_index_fragmentation",
-    description:
-      "Analyze index fragmentation and recommend maintenance: REBUILD (fragmentation ≥ 30%), REORGANIZE (5–30%), or OK (< 5%). Generates ready-to-run ALTER INDEX statements (ONLINE=ON suggested automatically on editions that support it). Small indexes below minPageCount are excluded since fragmentation there is harmless.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tableName: {
-          type: "string",
-          description: "Optional: analyze only this table.",
-        },
-        minPageCount: {
-          type: "number",
-          description: "Ignore indexes smaller than this many pages (default: 100 ≈ 800 KB).",
-          default: 100,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_top_queries",
-    description:
-      "Find the most expensive queries from the plan cache, ranked by a chosen metric: cpu, duration, reads (logical I/O), writes, memory (grant size), or executions. Returns per-query totals and averages with the SQL text — the starting point for performance tuning.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        metric: {
-          type: "string",
-          enum: ["cpu", "duration", "reads", "writes", "memory", "executions"],
-          description: "Ranking metric (default: cpu)",
-          default: "cpu",
-        },
-        top: {
-          type: "number",
-          description: "Number of queries to return (default: 10, max: 50)",
-          default: 10,
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_performance_health",
-    description:
-      "Overall performance health check: top wait statistics (with benign waits filtered out), memory counters (Page Life Expectancy, memory grants pending, total vs target memory), workload counters (batch requests, compilations), and rule-based optimization recommendations (e.g. high CXPACKET → review MAXDOP, PAGEIOLATCH → check I/O and indexes, LCK_M → run mssql_find_blocking).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_find_blocking",
-    description:
-      "Find current blocking chains: which sessions are blocked, by whom, on what resource, and for how long. Identifies lead blockers (including idle sessions holding open transactions) with their SQL text. Supported: SQL Server 2019 (15.x), 2022 (16.x), 2025 (17.x) — all editions including Express. Requires VIEW SERVER STATE.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-  {
-    name: "mssql_get_deadlocks",
-    description:
-      "Retrieve recent deadlock events from the built-in system_health Extended Events session, including the full deadlock graph XML, victim sessions, and the queries involved. Source 'ring_buffer' (default, fast, recent events only) or 'file' (reads system_health .xel files, further back but slower). Supported: SQL Server 2019 (15.x), 2022 (16.x), 2025 (17.x) — all editions including Express. Requires VIEW SERVER STATE.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        maxEvents: {
-          type: "number",
-          description: "Maximum number of deadlock events to return (default: 5, max: 25)",
-          default: 5,
-        },
-        source: {
-          type: "string",
-          enum: ["ring_buffer", "file"],
-          description:
-            "'ring_buffer' = in-memory recent events (fast). 'file' = system_health event files (older history, slower).",
-          default: "ring_buffer",
-        },
-        response_format: {
-          type: "string",
-          enum: ["json", "markdown"],
-          description: "Response format (default: markdown)",
-          default: "markdown",
-        },
-      },
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-  },
-];
+        ["query", "fileName"],
+        { readOnly: false, destructive: false, idempotent: false }
+      )
+    );
+  }
+
+  for (const t of settings().customTools ?? []) {
+    const props: Record<string, JsonSchema> = {};
+    const required: string[] = [];
+    for (const p of t.parameters ?? []) {
+      const jsonType = ["int", "bigint", "decimal", "float"].includes(p.type) ? "number" : p.type === "bit" || p.type === "boolean" ? "boolean" : "string";
+      props[p.name] = { type: jsonType, description: `${p.description ?? p.name} (${p.type})`, ...(p.default !== undefined ? { default: p.default } : {}) };
+      if (p.required) required.push(p.name);
+    }
+    props.maxRows = { type: "number", description: "Rows per page (default 100, max 1000)." };
+    props.offset = { type: "number", description: "Row offset (default 0)." };
+    props.response_format = { ...FORMAT_ALL, default: "json" };
+    const conn = settings().connections?.[t.connection ?? settings().defaultConnection ?? ""];
+    const writable = conn ? conn.readOnly === false : false;
+    if (writable) props.confirmationToken = { type: "string", description: "Token from a previous write preview." };
+    tools.push({
+      name: t.name,
+      description: t.description,
+      inputSchema: { type: "object", properties: props, ...(required.length ? { required } : {}) },
+      annotations: { readOnlyHint: !writable, destructiveHint: writable, idempotentHint: !writable, openWorldHint: false },
+    } as Tool);
+  }
+  return tools;
+}
+
+// Handlers by tool name. "scoped" tools run inside a connection/database
+// context resolved from the call's 'connection' and 'database' arguments.
+type ToolHandler = (args: any) => Promise<string>;
+
+const TOOL_HANDLERS: Record<string, ToolHandler> = {
+  mssql_query: handleMssqlQuery,
+  mssql_explain: handleExplain,
+  mssql_execute_procedure: handleExecuteProcedure,
+  mssql_get_schema: handleMssqlGetSchema,
+  mssql_get_stored_procedures: handleMssqlGetStoredProcedures,
+  mssql_monitor_locks: handleMssqlMonitorLocks,
+  mssql_monitor_usage: handleMssqlMonitorUsage,
+  mssql_test_connection: handleTestConnection,
+  mssql_list_connections: handleListConnections,
+  mssql_list_databases: handleListDatabases,
+  mssql_list_tables: handleListTables,
+  mssql_sample_data: handleSampleData,
+  mssql_get_relationships: handleGetRelationships,
+  mssql_get_constraints: handleGetConstraints,
+  mssql_get_views: handleGetViews,
+  mssql_search_objects: handleSearchObjects,
+  mssql_search_definitions: handleSearchDefinitions,
+  mssql_profile_table: handleProfileTable,
+  mssql_analyze_indexes: handleAnalyzeIndexes,
+  mssql_analyze_storage: handleAnalyzeStorage,
+  mssql_index_fragmentation: handleIndexFragmentation,
+  mssql_top_queries: handleTopQueries,
+  mssql_query_store: handleQueryStore,
+  mssql_performance_health: handlePerformanceHealth,
+  mssql_find_blocking: handleFindBlocking,
+  mssql_get_deadlocks: handleGetDeadlocks,
+  mssql_job_start: handleJobStart,
+  mssql_job_status: handleJobStatus,
+  mssql_job_cancel: handleJobCancel,
+  mssql_job_list: handleJobList,
+  mssql_export_query: handleExportQuery,
+};
+
+// Legacy export kept for anything that imported the static list.
+const TOOLS: Tool[] = [];
 
 // Tool handlers
 
-// For an EXEC <proc>, verify the procedure is (a) on the whitelist and (b) does
-// not write to a persistent table. Throws with a descriptive message if not.
-// Returns the procedure definition's effective read-only status.
+// For an EXEC <proc>, verify the procedure is (a) on the allow-list of the
+// current connection and (b) does not write to a persistent table. Throws with
+// a descriptive message if not. The definition is read from the database the
+// current call is using.
 async function assertExecProcIsReadOnly(procName: string): Promise<void> {
-  if (ALLOWED_PROCEDURES.size === 0) {
+  const allowed = callContext.getStore() ? currentProfile().allowedProcedures : ALLOWED_PROCEDURES;
+  if (allowed.size === 0) {
     throw new Error(
-      "Executing stored procedures is disabled. Set MSSQL_ALLOWED_PROCEDURES to a comma-separated whitelist to enable it."
+      "Executing stored procedures is disabled. Set MSSQL_ALLOWED_PROCEDURES (or the connection's allowedProcedures) to a comma-separated allow-list to enable it."
     );
   }
-  if (!ALLOWED_PROCEDURES.has(normalizeProcName(procName))) {
-    throw new Error(
-      `Stored procedure '${procName}' is not on the allowed list (MSSQL_ALLOWED_PROCEDURES).`
-    );
+  if (!allowed.has(normalizeProcName(procName))) {
+    throw new Error(`Stored procedure '${procName}' is not on the allowed list (MSSQL_ALLOWED_PROCEDURES).`);
   }
 
   const dbPool = await getPool();
@@ -1305,6 +1906,552 @@ async function assertExecProcIsReadOnly(procName: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Parameter binding
+//
+// Caller-supplied values are sent as real SQL parameters (sp_executesql), never
+// spliced into the statement text. Types are inferred from the JSON value or
+// given explicitly as { "value": ..., "type": "int" }.
+// ---------------------------------------------------------------------------
+type ParamTypeName =
+  | "string"
+  | "nvarchar"
+  | "varchar"
+  | "int"
+  | "bigint"
+  | "smallint"
+  | "tinyint"
+  | "decimal"
+  | "float"
+  | "bit"
+  | "boolean"
+  | "date"
+  | "datetime"
+  | "datetime2"
+  | "datetimeoffset"
+  | "time"
+  | "uniqueidentifier"
+  | "varbinary";
+
+interface BoundParam {
+  name: string;
+  value: unknown;
+  type: ParamTypeName | null;
+  output: boolean;
+}
+
+const PARAM_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+function sqlTypeFor(type: ParamTypeName | null, value: unknown): sql.ISqlType | (() => sql.ISqlType) {
+  switch (type) {
+    case "string":
+    case "nvarchar":
+      return sql.NVarChar(sql.MAX);
+    case "varchar":
+      return sql.VarChar(sql.MAX);
+    case "int":
+      return sql.Int;
+    case "bigint":
+      return sql.BigInt;
+    case "smallint":
+      return sql.SmallInt;
+    case "tinyint":
+      return sql.TinyInt;
+    case "decimal":
+      return sql.Decimal(38, 10);
+    case "float":
+      return sql.Float;
+    case "bit":
+    case "boolean":
+      return sql.Bit;
+    case "date":
+      return sql.Date;
+    case "datetime":
+      return sql.DateTime;
+    case "datetime2":
+      return sql.DateTime2(7);
+    case "datetimeoffset":
+      return sql.DateTimeOffset(7);
+    case "time":
+      return sql.Time(7);
+    case "uniqueidentifier":
+      return sql.UniqueIdentifier;
+    case "varbinary":
+      return sql.VarBinary(sql.MAX);
+    default:
+      if (typeof value === "boolean") return sql.Bit;
+      if (typeof value === "number") {
+        if (Number.isInteger(value)) return Math.abs(value) <= 2147483647 ? sql.Int : sql.BigInt;
+        return sql.Float;
+      }
+      return sql.NVarChar(sql.MAX);
+  }
+}
+
+// T-SQL type to DECLARE a parameter as, for compiling an estimated plan.
+// SQL Server returns no showplan for an RPC (sp_executesql) call, so a
+// parameterized statement is compiled as "DECLARE @p <type>; <statement>"
+// instead. No value is assigned: the optimizer does not sniff local
+// variables, so the plan is the same, and no caller value becomes SQL text.
+function tsqlTypeFor(type: ParamTypeName | null, value: unknown): string {
+  switch (type) {
+    case "string":
+    case "nvarchar":
+      return "nvarchar(max)";
+    case "varchar":
+      return "varchar(max)";
+    case "decimal":
+      return "decimal(38,10)";
+    case "boolean":
+      return "bit";
+    case "datetime2":
+      return "datetime2(7)";
+    case "datetimeoffset":
+      return "datetimeoffset(7)";
+    case "time":
+      return "time(7)";
+    case "varbinary":
+      return "varbinary(max)";
+    case null:
+      if (typeof value === "boolean") return "bit";
+      if (typeof value === "number") {
+        if (Number.isInteger(value)) return Math.abs(value) <= 2147483647 ? "int" : "bigint";
+        return "float";
+      }
+      return "nvarchar(max)";
+    default:
+      return type; // int, bigint, smallint, tinyint, float, bit, date, datetime, uniqueidentifier
+  }
+}
+
+const PARAM_TYPES: ParamTypeName[] = [
+  "string", "nvarchar", "varchar", "int", "bigint", "smallint", "tinyint", "decimal", "float", "bit", "boolean",
+  "date", "datetime", "datetime2", "datetimeoffset", "time", "uniqueidentifier", "varbinary",
+];
+
+function coerceParamValue(value: unknown, type: ParamTypeName | null): unknown {
+  if (value instanceof Date || Buffer.isBuffer(value)) return value;
+  if (value === null || value === undefined) return null;
+  if ((type === "date" || type === "datetime" || type === "datetime2" || type === "datetimeoffset") && typeof value === "string") {
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) throw new Error(`'${value}' is not a valid ${type}.`);
+    return d;
+  }
+  if (type === "varbinary" && typeof value === "string") {
+    const hex = value.replace(/^0x/i, "");
+    if (!/^[0-9a-fA-F]*$/.test(hex) || hex.length % 2 !== 0) throw new Error("varbinary parameters must be hex strings.");
+    return Buffer.from(hex, "hex");
+  }
+  if ((type === "bit" || type === "boolean") && typeof value === "string") return value === "true" || value === "1";
+  if (value !== null && typeof value === "object") throw new Error("Parameter values must be strings, numbers, booleans or null.");
+  return value;
+}
+
+function parseParameters(raw: unknown): BoundParam[] {
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("'parameters' must be an object mapping parameter names (without @) to values.");
+  }
+  const out: BoundParam[] = [];
+  for (const [rawName, spec] of Object.entries(raw as Record<string, unknown>)) {
+    const name = rawName.replace(/^@/, "");
+    if (!PARAM_NAME_RE.test(name)) throw new Error(`Invalid parameter name '${rawName}'.`);
+    if (name.toLowerCase().startsWith("__mcp")) throw new Error(`Parameter names starting with __mcp are reserved.`);
+    let value: unknown = spec;
+    let type: ParamTypeName | null = null;
+    let output = false;
+    if (spec !== null && typeof spec === "object" && !Array.isArray(spec)) {
+      const s = spec as { value?: unknown; type?: string; output?: boolean };
+      value = s.value ?? null;
+      if (s.type !== undefined) {
+        const t = String(s.type).toLowerCase() as ParamTypeName;
+        if (!PARAM_TYPES.includes(t)) throw new Error(`Parameter '${name}': unsupported type '${s.type}'. Use one of: ${PARAM_TYPES.join(", ")}.`);
+        type = t;
+      }
+      output = s.output === true;
+    }
+    out.push({ name, value: coerceParamValue(value, type), type, output });
+  }
+  if (out.length > 200) throw new Error("At most 200 parameters are allowed.");
+  return out;
+}
+
+function bindParameters(request: sql.Request, params: BoundParam[]): void {
+  for (const p of params) {
+    const t = sqlTypeFor(p.type, p.value);
+    if (p.output) request.output(p.name, t as sql.ISqlType, p.value ?? null);
+    else request.input(p.name, t as sql.ISqlType, p.value);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The guard: every tool that runs caller-influenced SQL goes through here.
+// ---------------------------------------------------------------------------
+function rejectStatement(category: string, reason: string, query: string): never {
+  auditLog({ event: "rejected", tool: currentCtx().toolName, category, reason, query: truncateForLog(query) });
+  throw new Error(reason);
+}
+
+interface GuardResult {
+  /** True when the statement only reads (or writes session-local temp objects). */
+  isRead: boolean;
+  classification: QueryClassification;
+}
+
+async function guardStatement(query: string, params: BoundParam[], opts: { skipPolicy?: boolean } = {}): Promise<GuardResult> {
+  if (typeof query !== "string" || query.trim() === "") {
+    throw new Error("'query' is required and must be a non-empty string.");
+  }
+  if (query.length > 1_000_000) throw new Error("Statement is larger than 1,000,000 characters.");
+
+  // Server-level dangerous statements are blocked in BOTH modes.
+  const dangerous = findDangerousStatement(query);
+  if (dangerous) {
+    rejectStatement(
+      "dangerous",
+      `This statement is always blocked: ${dangerous}. Server-level and destructive administrative operations are never allowed through this tool.`,
+      query
+    );
+  }
+
+  const profile = currentProfile();
+  // With a session context configured (the key Row-Level Security policies
+  // read), the caller must not be able to overwrite it mid-session.
+  if (profile.sessionContext && /(?<![A-Z0-9_])SP_SET_SESSION_CONTEXT(?![A-Z0-9_])/i.test(sanitizeForAnalysis(query))) {
+    rejectStatement("session-context", "sp_set_session_context is managed by the server for this connection and cannot be called directly.", query);
+  }
+
+  const classification = classifyQuery(query);
+  const isRead = classification.kind === "read";
+  if (profile.readOnly) {
+    if (classification.kind === "rejected") {
+      rejectStatement(
+        "read-only",
+        `Read-only mode (MSSQL_READ_ONLY=true): only read-only queries are allowed (${classification.reason}). Use a SELECT / WITH...SELECT, a DECLARE/INSERT/CREATE TABLE # batch that writes only to LOCAL #temp/@table variables (global ##temp is not allowed), or EXEC of a whitelisted read-only procedure.`,
+        query
+      );
+    }
+    if (classification.kind === "exec") {
+      try {
+        await assertExecProcIsReadOnly(classification.procName);
+      } catch (err) {
+        rejectStatement("procedure", (err as Error).message, query);
+      }
+    }
+  }
+
+  if ((profile.policy || profile.allowedDatabases) && !opts.skipPolicy) await enforcePolicy(query, params);
+  return { isRead: isRead || (profile.readOnly && classification.kind === "exec"), classification };
+}
+
+// ---------------------------------------------------------------------------
+// Execution plans
+//
+// SET SHOWPLAN_XML / SET STATISTICS XML are SESSION settings, so the SET and
+// the statement must run on the same physical connection. Plans are captured
+// inside a transaction (which pins one connection) on a dedicated "diag" pool
+// that ordinary queries never use, and the transaction is ALWAYS rolled back —
+// an actual plan executes the statement, and this guarantees its writes (in
+// write mode) do not persist. If resetting the session fails, the diag pool is
+// discarded rather than reused.
+// ---------------------------------------------------------------------------
+const SHOWPLAN_COLUMN = "Microsoft SQL Server 2005 XML Showplan";
+
+interface CapturedPlan {
+  plans: string[];
+  resultSets: Array<{ columns: string[]; rows: Record<string, unknown>[]; truncated: boolean }>;
+  rowsAffected: number[];
+}
+
+/** Remove the "DECLARE @p <type>;" lines capturePlan adds from a plan's statement text. */
+function stripDeclaredParams(text: string, params: BoundParam[]): string {
+  let out = text;
+  for (const p of params) {
+    const m = new RegExp(`^\\s*DECLARE\\s+@${p.name}\\s+[^;]*;\\s*`, "i").exec(out);
+    if (m) out = out.slice(m[0].length);
+  }
+  return out;
+}
+
+// Statements that would end (or restart) the transaction an actual plan or a
+// dry run executes inside; with them, "always rolled back" would not hold.
+const TRANSACTION_CONTROL_RE = /(?<![A-Z0-9_@#$])(?:COMMIT|ROLLBACK|SAVE\s+TRAN(?:SACTION)?|BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?|IMPLICIT_TRANSACTIONS)(?![A-Z0-9_$])/i;
+
+// A trigger can COMMIT every transaction level (WHILE @@TRANCOUNT > 0 COMMIT),
+// which no wrapping transaction can stop. Before executing a statement "for a
+// rolled-back preview" on a write-enabled connection, compile it and refuse if
+// it is not plain DML (DDL fires DDL triggers), touches another database, or
+// touches any table or view that has a trigger.
+async function assertNoTriggerCanCommit(query: string, params: BoundParam[]): Promise<void> {
+  const estimated = await capturePlan(query, params, "estimated");
+  const objects = new Map<string, string>();
+  for (const xml of estimated.plans) {
+    const refs = extractPlanReferences(xml);
+    for (const st of refs.statements) {
+      if (st.hasPlan) continue;
+      const type = st.type.toUpperCase();
+      if (POLICY_NO_PLAN_OK.has(type) && type !== "EXECUTE PROC") continue;
+      if (type === "CREATE TABLE" && /^[\s;]*CREATE\s+TABLE\s+#/i.test(st.text)) continue;
+      throw new Error(`Dry runs and actual plans on a write-enabled connection support DML only; '${st.type}' could fire DDL triggers that escape the rollback.`);
+    }
+    if (refs.remote) throw new Error("Dry runs and actual plans cannot include linked-server access.");
+    for (const o of refs.objects) {
+      if (o.isTemp || (o.database ?? "").toLowerCase() === "mssqlsystemresource") continue;
+      objects.set(`${o.database}|${o.schema}|${o.table}`.toLowerCase(), [o.database, o.schema, o.table].filter(Boolean).map((p) => `[${String(p).replace(/]/g, "]]")}]`).join("."));
+    }
+  }
+  if (objects.size === 0) return;
+  const req = (await getPool()).request();
+  const names = [...objects.values()];
+  names.forEach((n, i) => req.input(`o${i}`, sql.NVarChar(800), n));
+  const rows = names.map((_n, i) => `(@o${i})`).join(", ");
+  const result = await req.query(`
+    SELECT v.name, DB_NAME() AS current_db, PARSENAME(v.name, 3) AS db_part,
+      CASE WHEN OBJECT_ID(v.name) IS NULL THEN NULL
+           ELSE CAST(OBJECTPROPERTY(OBJECT_ID(v.name), 'HasAfterTrigger') AS int) | CAST(OBJECTPROPERTY(OBJECT_ID(v.name), 'HasInsteadOfTrigger') AS int) END AS has_trigger
+    FROM (VALUES ${rows}) AS v(name)`);
+  for (const r of result.recordset as Array<{ name: string; current_db: string; db_part: string | null; has_trigger: number | null }>) {
+    if (r.db_part && r.db_part.toLowerCase() !== String(r.current_db).toLowerCase()) {
+      throw new Error(`Dry runs and actual plans on a write-enabled connection cannot touch another database (${r.name}).`);
+    }
+    if (r.has_trigger !== 0) {
+      throw new Error(`Dry runs and actual plans are not available because ${r.name} has a trigger, which could commit and escape the rollback.`);
+    }
+  }
+}
+
+async function capturePlan(query: string, params: BoundParam[], mode: "estimated" | "actual", maxRows = 50): Promise<CapturedPlan> {
+  const ctx = currentCtx();
+  if (mode === "actual") {
+    const analyzed = sanitizeForAnalysis(query);
+    if (TRANSACTION_CONTROL_RE.test(analyzed)) {
+      throw new Error("Actual plans and dry runs execute the statement inside a transaction that is rolled back, so the statement may not contain COMMIT, ROLLBACK, BEGIN/SAVE TRANSACTION or SET IMPLICIT_TRANSACTIONS.");
+    }
+    // A procedure can end the transaction from inside its body, where the text
+    // check cannot see it. On a connection that allows writes, refuse.
+    if (!ctx.profile.readOnly && /(?<![A-Z0-9_@#$])EXEC(?:UTE)?(?![A-Z0-9_$])/i.test(analyzed)) {
+      throw new Error("Actual plans and dry runs of EXEC are not available on a write-enabled connection: a procedure could commit from inside its body and escape the rollback.");
+    }
+    if (!ctx.profile.readOnly) await assertNoTriggerCanCommit(query, params);
+  }
+  const pool = await getDiagPool();
+  const setting = mode === "estimated" ? "SHOWPLAN_XML" : "STATISTICS XML";
+  const tx = pool.transaction();
+  await tx.begin();
+  let sessionReset = false;
+  const onAbort = () => {
+    tx.rollback().catch(() => {});
+  };
+  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await tx.request().batch(`SET ${setting} ON`);
+    // Second, nested level: a COMMIT the checks above missed (e.g. in a
+    // trigger) only decrements @@TRANCOUNT instead of committing.
+    if (mode === "actual") await tx.request().batch("BEGIN TRANSACTION");
+    const req = tx.request();
+    let result: sql.IResult<unknown>;
+    if (mode === "estimated") {
+      // An estimated plan executes nothing, so session context is irrelevant,
+      // and parameters are declared rather than bound (see tsqlTypeFor).
+      const declare = params.map((p) => `DECLARE @${p.name} ${tsqlTypeFor(p.type, p.value)};\n`).join("");
+      result = await req.batch(declare + query);
+    } else {
+      // Session context matters for an ACTUAL plan: the statement really runs
+      // and RLS predicates apply.
+      bindParameters(req, params);
+      const prefix = sessionContextPrefix(ctx.profile.sessionContext);
+      result = params.length > 0 || prefix ? await req.query(prefix + query) : await req.batch(query);
+    }
+    const plans: string[] = [];
+    const resultSets: CapturedPlan["resultSets"] = [];
+    for (const rs of (result.recordsets ?? []) as unknown as Array<Record<string, unknown>[] & { columns?: Record<string, unknown> }>) {
+      const cols = Object.keys(rs.columns ?? rs[0] ?? {});
+      if (cols.length === 1 && cols[0] === SHOWPLAN_COLUMN) {
+        for (const row of rs) plans.push(String(row[SHOWPLAN_COLUMN] ?? ""));
+      } else {
+        resultSets.push({ columns: cols, rows: rs.slice(0, maxRows), truncated: rs.length > maxRows });
+      }
+    }
+    if (mode === "actual") {
+      const tc = await tx.request().query("SELECT @@TRANCOUNT AS n");
+      const n = Number((tc.recordset?.[0] as { n?: number } | undefined)?.n ?? 0);
+      if (n < 2) {
+        auditLog({ event: "rollback-escape", tool: ctx.toolName, trancount: n, query: truncateForLog(query) });
+        throw new Error(`The statement changed the transaction level (@@TRANCOUNT ${n}, expected 2); its effects may not have been rolled back. Check the data.`);
+      }
+    }
+    await tx.request().batch(`SET ${setting} OFF`);
+    sessionReset = true;
+    return { plans, resultSets, rowsAffected: (result.rowsAffected ?? []) as number[] };
+  } finally {
+    ctx.signal?.removeEventListener("abort", onAbort);
+    await tx.rollback().catch(() => {});
+    if (!sessionReset) {
+      // Never let a connection that may still be in SHOWPLAN mode be reused.
+      const key = `${ctx.profile.poolKey}|${ctx.database ?? ""}|diag`;
+      discardPool(key, `could not reset SET ${setting}`, null);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Object / column access policy
+//
+// Enforced from the optimizer's own compiled plan (estimated showplan): the
+// engine resolves every table and column the statement touches — views are
+// expanded to their base tables, synonyms resolved, SELECT * expanded, and
+// columns used only in WHERE/JOIN/ORDER BY included. Matching names against
+// that list avoids the blind spots of parsing SQL text.
+//
+// Conservative by design: if the statement cannot be compiled for
+// verification, calls functions whose bodies the plan does not expand, or
+// touches a linked server, it is refused while a policy is active.
+// ---------------------------------------------------------------------------
+function patternMatches(p: CompiledPattern, db: string | null, schema: string | null, table: string, column?: string): boolean {
+  const eq = (pat: string | null, v: string | null) => pat === null || (v !== null && pat === v.toLowerCase());
+  if (!eq(p.table, table)) return false;
+  if (!eq(p.schema, schema)) return false;
+  if (!eq(p.db, db)) return false;
+  if (p.column !== null && column !== undefined && p.column !== column.toLowerCase()) return false;
+  return true;
+}
+
+const SYSTEM_SCHEMAS = new Set(["sys", "information_schema"]);
+const SYSTEM_DATABASES = new Set(["mssqlsystemresource"]);
+
+function isSystemObject(db: string | null, schema: string | null): boolean {
+  return (schema !== null && SYSTEM_SCHEMAS.has(schema.toLowerCase())) || (db !== null && SYSTEM_DATABASES.has(db.toLowerCase()));
+}
+
+// Statement types that run without a query plan and touch no table, so the
+// plan has nothing to verify for them. EXECUTE PROC is listed because the
+// procedure's own statements appear (and are checked) right after it.
+const POLICY_NO_PLAN_OK = new Set([
+  "ASSIGN", "SET ON/OFF", "COND", "PRINT", "BEGIN TRY", "END TRY", "BEGIN CATCH", "END CATCH",
+  "RETURN NONE", "RETURN", "SELECT WITHOUT QUERY", "EXECUTE PROC", "GOTO", "LABEL", "WAITFOR", "BREAK", "CONTINUE",
+]);
+
+function checkReferencesAgainstPolicy(refs: PlanReferences, policy: CompiledPolicy): string | null {
+  // Fail closed: any statement the engine lists without a plan we can verify
+  // (DDL such as TRUNCATE/DROP/ALTER/CREATE INDEX, dynamic SQL strings, ...)
+  // is refused, because its target never shows up as a plan object.
+  for (const st of refs.statements) {
+    if (st.hasPlan) continue;
+    const type = st.type.toUpperCase();
+    if (type === "EXECUTE PROC" && !st.expanded) {
+      return "the statement executes a procedure whose body is not included in the plan (encrypted, CLR or extended procedure), so it cannot be verified against the access policy";
+    }
+    if (type === "EXECUTE PROC" && /\bsp_(?:executesql|sqlexec)\b/i.test(st.text)) {
+      return "the statement runs dynamic SQL (sp_executesql) inside a procedure, which the plan does not expand and so cannot be verified against the access policy";
+    }
+    if (POLICY_NO_PLAN_OK.has(type)) continue;
+    if (type === "CREATE TABLE" && /^[\s;]*CREATE\s+TABLE\s+#/i.test(st.text)) continue;
+    return `the statement type '${st.type || st.element}' cannot be verified against the access policy (it has no query plan listing the objects it touches)`;
+  }
+  if (refs.remote) return "the statement accesses a linked server, which cannot be verified against the access policy";
+  for (const fn of refs.functions) {
+    const parts = fn.split(".").map((x) => unbracketName(x));
+    const schema = parts.length >= 2 ? parts[parts.length - 2] : null;
+    const db = parts.length >= 3 ? parts[parts.length - 3] : null;
+    if (!isSystemObject(db, schema)) {
+      return `the statement calls function ${fn}, whose body is not visible in the plan and so cannot be verified against the access policy`;
+    }
+  }
+  for (const o of refs.objects) {
+    if (o.isTemp) continue;
+    const system = isSystemObject(o.database, o.schema);
+    const label = [o.database, o.schema, o.table].filter(Boolean).join(".");
+    for (const d of policy.deny) {
+      if (patternMatches(d, o.database, o.schema, o.table)) return `access to ${label} is denied by policy (${d.source})`;
+    }
+    if (system && policy.allowSystemObjects) continue;
+    for (const list of policy.allowLists) {
+      if (!list.some((a) => patternMatches(a, o.database, o.schema, o.table))) {
+        return `${label} is not in the allowed objects for this connection/role`;
+      }
+    }
+  }
+  for (const c of refs.columns) {
+    if (c.table.startsWith("#") || c.table.startsWith("@")) continue;
+    for (const d of policy.denyColumns) {
+      if (patternMatches(d, c.database, c.schema, c.table, c.column) && (d.column === null || d.column === c.column.toLowerCase())) {
+        return `column ${[c.schema, c.table, c.column].filter(Boolean).join(".")} is denied by policy (${d.source}); if the query uses SELECT *, list the columns you need explicitly`;
+      }
+    }
+  }
+  return null;
+}
+
+function unbracketName(s: string): string {
+  const t = s.trim();
+  return t.startsWith("[") && t.endsWith("]") ? t.slice(1, -1) : t;
+}
+
+// With only allowedDatabases set, statements are still verified (fail closed)
+// so free SQL cannot reach other databases with three-part names or USE.
+const NO_OBJECT_RESTRICTIONS: CompiledPolicy = { allowLists: [], deny: [], denyColumns: [], allowSystemObjects: true };
+
+function checkDatabaseFence(refs: PlanReferences, allowed: string[]): string | null {
+  if (refs.statements.some((st) => st.element === "StmtUseDb" || /^USE\b/i.test(st.type))) {
+    return "USE is not allowed on this connection; pass the 'database' argument instead";
+  }
+  const ok = new Set(allowed.map((d) => d.toLowerCase()));
+  for (const o of refs.objects) {
+    if (o.isTemp || o.database === null) continue;
+    const db = o.database.toLowerCase();
+    if (db === "mssqlsystemresource" || db === "tempdb" || ok.has(db)) continue;
+    return `database '${o.database}' is not in this connection's allowed databases (${allowed.join(", ")})`;
+  }
+  return null;
+}
+
+async function enforcePolicy(query: string, params: BoundParam[]): Promise<void> {
+  const profile = currentProfile();
+  const policy = profile.policy ?? (profile.allowedDatabases ? NO_OBJECT_RESTRICTIONS : null);
+  if (!policy) return;
+  let captured: CapturedPlan;
+  try {
+    captured = await capturePlan(query, params, "estimated");
+  } catch (err) {
+    rejectStatement(
+      "policy",
+      `An access policy or database allow-list is active and this statement could not be compiled for verification (${describeError(err)}). ` +
+        "Batches that create #temp tables and then use them cannot be verified; rewrite as a single statement or a CTE.",
+      query
+    );
+  }
+  if (captured.plans.length === 0) {
+    rejectStatement("policy", "An access policy or database allow-list is active and no plan was produced to verify this statement against.", query);
+  }
+  for (const xml of captured.plans) {
+    const refs = extractPlanReferences(xml);
+    const violation =
+      checkReferencesAgainstPolicy(refs, policy) ?? (profile.allowedDatabases ? checkDatabaseFence(refs, profile.allowedDatabases) : null);
+    if (violation) rejectStatement("policy", `Access policy: ${violation}.`, query);
+  }
+}
+
+// Table-level policy check for metadata tools (schema listing, sample data):
+// returns false when the policy would refuse every read of the table.
+function tableVisibleUnderPolicy(schema: string | null, table: string): boolean {
+  const policy = currentProfile().policy;
+  if (!policy) return true;
+  const db = currentCtx().database ?? currentProfile().conn.database ?? null;
+  if (policy.deny.some((d) => patternMatches(d, d.db === null ? null : db, schema, table))) return false;
+  if (isSystemObject(null, schema) && policy.allowSystemObjects) return true;
+  return policy.allowLists.every((list) => list.some((a) => patternMatches(a, a.db === null ? null : db, schema, table)));
+}
+
+function columnVisibleUnderPolicy(schema: string | null, table: string, column: string): boolean {
+  const policy = currentProfile().policy;
+  if (!policy) return true;
+  return !policy.denyColumns.some((d) => patternMatches(d, null, schema, table, column) && (d.column === null || d.column === column.toLowerCase()));
+}
+
+// ---------------------------------------------------------------------------
+// Result streaming
+// ---------------------------------------------------------------------------
+
 // One page of a streamed result set.
 type QueryPage = {
   columns: string[];
@@ -1312,24 +2459,26 @@ type QueryPage = {
   scanned: number; // rows observed in the first recordset before we stopped
   hasMore: boolean;
   totalKnown: boolean; // false when we cancelled before the end of the set
+  /** Result sets after the first (each capped at the page size), when the first was read to its end. */
+  additional: Array<{ columns: string[]; rows: Record<string, unknown>[]; rowCount: number; truncated: boolean }>;
+  rowsAffected: number;
 };
 
-// Read a query's first recordset in STREAMING mode, keeping only the requested
+// Read a query's result sets in STREAMING mode, keeping only the requested
 // page in memory.
 //
-// The previous implementation awaited the whole recordset and then sliced it,
-// so `SELECT * FROM HugeTable` buffered every row into the server process
-// before maxRows was ever applied — a query that is perfectly legal under the
-// read-only allow-list could exhaust the heap. Streaming bounds memory to
-// `limit` rows regardless of how large the result set is, and cancelling one
-// row past the window stops the server from shipping the rest over the wire.
-//
-// Only the FIRST recordset is returned, matching the previous
-// `result.recordset` behaviour for DECLARE/INSERT batches.
-async function streamQueryPage(query: string, offset: number, limit: number): Promise<QueryPage> {
+// Streaming bounds memory to `limit` rows regardless of how large the result
+// set is, and cancelling one row past the window stops the server from
+// shipping the rest over the wire. Paging (offset/limit) applies to the FIRST
+// result set — SQL Server has no server-side cursor for arbitrary ad-hoc SQL,
+// so rows before the offset are skipped as they stream past. When the first
+// set is read to its end, later result sets (a batch or procedure returning
+// several) are collected too, each capped at `limit` rows.
+async function streamQueryPage(query: string, offset: number, limit: number, params: BoundParam[] = []): Promise<QueryPage> {
   const dbPool = await getPool();
   const request = dbPool.request();
   request.stream = true;
+  bindParameters(request, params);
 
   const rows: Record<string, unknown>[] = [];
   let columns: string[] = [];
@@ -1338,14 +2487,28 @@ async function streamQueryPage(query: string, offset: number, limit: number): Pr
   let hasMore = false;
   let stoppedEarly = false;
   let streamError: Error | null = null;
+  let rowsAffected = 0;
+  const additional: QueryPage["additional"] = [];
+  const MAX_ADDITIONAL_SETS = 10;
 
   request.on("recordset", (cols: Record<string, unknown>) => {
     recordsetIndex += 1;
     if (recordsetIndex === 0) columns = Object.keys(cols ?? {});
+    else if (!stoppedEarly && additional.length < MAX_ADDITIONAL_SETS) {
+      additional.push({ columns: Object.keys(cols ?? {}), rows: [], rowCount: 0, truncated: false });
+    }
   });
 
   request.on("row", (row: Record<string, unknown>) => {
-    if (recordsetIndex !== 0 || stoppedEarly) return;
+    if (stoppedEarly) return;
+    if (recordsetIndex > 0) {
+      const set = additional[recordsetIndex - 1];
+      if (!set) return;
+      set.rowCount += 1;
+      if (set.rows.length < limit) set.rows.push(row);
+      else set.truncated = true;
+      return;
+    }
 
     scanned += 1;
     if (scanned <= offset) return; // still skipping to the start of the page
@@ -1362,6 +2525,10 @@ async function streamQueryPage(query: string, offset: number, limit: number): Pr
     request.cancel();
   });
 
+  request.on("rowsaffected", (n: number) => {
+    if (typeof n === "number") rowsAffected += n;
+  });
+
   // In stream mode the driver EMITS errors instead of rejecting the promise,
   // so an unhandled 'error' event would otherwise crash the process.
   request.on("error", (err: Error) => {
@@ -1373,54 +2540,212 @@ async function streamQueryPage(query: string, offset: number, limit: number): Pr
   // A cancel surfaces here as an error too; that one is expected and ignored.
   if (streamError && !stoppedEarly) throw streamError;
 
-  return { columns, rows, scanned, hasMore, totalKnown: !stoppedEarly };
+  return { columns, rows, scanned, hasMore, totalKnown: !stoppedEarly, additional, rowsAffected };
 }
 
-async function handleMssqlQuery(args: QueryArgs): Promise<string> {
-  const { query, response_format = "json" } = args;
-  const limit = coerceInt(args.maxRows, "maxRows", { min: 1, max: 1000, fallback: 100 });
-  const offset = coerceInt(args.offset, "offset", { min: 0, max: 10_000_000, fallback: 0 });
+// ---------------------------------------------------------------------------
+// Output formatting
+// ---------------------------------------------------------------------------
+type ResponseFormat = "json" | "markdown" | "csv";
 
-  if (typeof query !== "string" || query.trim() === "") {
-    throw new Error("'query' is required and must be a non-empty string.");
+function csvCell(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  let s: string;
+  if (v instanceof Date) s = v.toISOString();
+  else if (Buffer.isBuffer(v)) s = `0x${v.toString("hex")}`;
+  else if (typeof v === "object") s = JSON.stringify(v);
+  else s = String(v);
+  return /[",\r\n]/.test(s) || /^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function toCsv(rows: Record<string, unknown>[], columns?: string[]): string {
+  const cols = columns && columns.length > 0 ? columns : Object.keys(rows[0] ?? {});
+  return [cols.map(csvCell).join(","), ...rows.map((r) => cols.map((c) => csvCell(r[c])).join(","))].join("\r\n");
+}
+
+function markdownCell(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  const s = v instanceof Date ? v.toISOString() : Buffer.isBuffer(v) ? `0x${v.toString("hex")}` : typeof v === "object" ? JSON.stringify(v) : String(v);
+  return s.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+}
+
+function renderRows(rows: Record<string, unknown>[], format: ResponseFormat, emptyMessage = "_No rows._", columns?: string[]): string {
+  if (format === "json") return JSON.stringify(rows, null, 2);
+  if (format === "csv") return rows.length === 0 && !columns?.length ? "" : toCsv(rows, columns);
+  return toMarkdownTable(rows, emptyMessage);
+}
+
+function parseFormat(v: unknown, fallback: ResponseFormat, allowed: ResponseFormat[] = ["json", "markdown", "csv"]): ResponseFormat {
+  if (v === undefined || v === null) return fallback;
+  if (typeof v === "string" && (allowed as string[]).includes(v)) return v as ResponseFormat;
+  throw new Error(`response_format must be one of: ${allowed.join(", ")}.`);
+}
+
+// ---------------------------------------------------------------------------
+// Write confirmation
+//
+// With writeConfirmation = "token" (or "elicit" on a client without
+// elicitation support), the first call of a write returns a preview — what the
+// statement does, which tables it targets, the optimizer's row estimate — and
+// a one-time token. Running it requires calling again with that token within
+// five minutes; the token is bound to the exact statement, parameters,
+// connection and database. With "elicit" and a client that supports MCP
+// elicitation, the user is asked directly instead.
+// ---------------------------------------------------------------------------
+const PENDING_CONFIRMATIONS = new Map<string, { digest: string; expires: number }>();
+const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
+
+function statementDigest(query: string, params: BoundParam[]): string {
+  const ctx = currentCtx();
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([ctx.profile.poolKey, ctx.database, ctx.identity.user, query, params.map((p) => [p.name, p.type, String(p.value)])]))
+    .digest("hex");
+}
+
+interface WritePreview {
+  statements: Array<{ type: string; text: string; estimatedRows: number | null }>;
+  targets: string[];
+  dryRunRowsAffected: number[] | null;
+  note: string | null;
+}
+
+async function buildWritePreview(query: string, params: BoundParam[], dryRun: boolean): Promise<WritePreview> {
+  let statements: WritePreview["statements"] = [];
+  let targets: string[] = [];
+  let note: string | null = null;
+  try {
+    const captured = await capturePlan(query, params, "estimated");
+    for (const xml of captured.plans) {
+      const summary = describePlan(xml, 50);
+      statements = statements.concat(
+        summary.statements.map((s) => ({ type: s.type, text: stripDeclaredParams(s.text, params).slice(0, 300), estimatedRows: s.estimatedRows }))
+      );
+      for (const m of xml.matchAll(/<Update\b[\s\S]*?<Object\s[^>]*?\/?>/g)) {
+        const obj = /<Object\s[^>]*?\/?>/.exec(m[0])?.[0] ?? "";
+        const name = [/Schema="([^"]*)"/.exec(obj)?.[1], /Table="([^"]*)"/.exec(obj)?.[1]].filter(Boolean).join(".");
+        if (name && !targets.includes(name)) targets.push(name);
+      }
+    }
+  } catch (err) {
+    note = `Estimated plan unavailable (${describeError(err)}); the preview is based on the statement text only.`;
   }
+  let dryRunRowsAffected: number[] | null = null;
+  if (dryRun) {
+    const captured = await capturePlan(query, params, "actual", 0);
+    dryRunRowsAffected = captured.rowsAffected;
+  }
+  return { statements, targets, dryRunRowsAffected, note };
+}
 
-  // Server-level dangerous statements are blocked in BOTH modes.
-  const dangerous = findDangerousStatement(query);
-  if (dangerous) {
-    throw new Error(
-      `This statement is always blocked: ${dangerous}. Server-level and destructive administrative operations are never allowed through this tool.`
+function formatPreview(query: string, preview: WritePreview, token: string | null): string {
+  const lines: string[] = ["## ✋ Write requires confirmation", ""];
+  lines.push("```sql", query.length > 2000 ? `${query.slice(0, 2000)}\n-- …truncated` : query, "```", "");
+  if (preview.statements.length > 0) {
+    lines.push("| Statement | Estimated rows | Text |", "| --- | --- | --- |");
+    for (const s of preview.statements) lines.push(`| ${s.type} | ${s.estimatedRows ?? "?"} | ${markdownCell(s.text)} |`);
+    lines.push("");
+  }
+  if (preview.targets.length > 0) lines.push(`**Tables modified:** ${preview.targets.join(", ")}`, "");
+  if (preview.dryRunRowsAffected) {
+    lines.push(`**Dry run (executed in a transaction, then rolled back):** rows affected per statement: ${preview.dryRunRowsAffected.join(", ") || "0"}`, "");
+  }
+  if (preview.note) lines.push(`_${preview.note}_`, "");
+  if (token) {
+    lines.push(
+      `To execute, call the same tool again with the identical statement and parameters plus \`"confirmationToken": "${token}"\` (valid 5 minutes, single use). ` +
+        "Show this preview to the user and get their approval first."
     );
   }
+  return lines.join("\n");
+}
 
-  if (READ_ONLY) {
-    const classification = classifyQuery(query);
-    if (classification.kind === "rejected") {
-      throw new Error(
-        `Read-only mode (MSSQL_READ_ONLY=true): only read-only queries are allowed (${classification.reason}). Use a SELECT / WITH...SELECT, a DECLARE/INSERT/CREATE TABLE # batch that writes only to LOCAL #temp/@table variables (global ##temp is not allowed), or EXEC of a whitelisted read-only procedure.`
-      );
+/** Returns null when the write may proceed, or a preview text to return instead. */
+async function confirmWrite(query: string, params: BoundParam[], args: { confirmationToken?: unknown; dryRun?: unknown }): Promise<string | null> {
+  const ctx = currentCtx();
+  const mode = ctx.profile.writeConfirmation;
+  if (mode === "off") return null;
+  const digest = statementDigest(query, params);
+
+  // Expire old tokens.
+  const now = Date.now();
+  for (const [t, v] of PENDING_CONFIRMATIONS) if (v.expires < now) PENDING_CONFIRMATIONS.delete(t);
+
+  if (typeof args.confirmationToken === "string") {
+    const pending = PENDING_CONFIRMATIONS.get(args.confirmationToken);
+    if (pending && pending.digest === digest && pending.expires >= now) {
+      PENDING_CONFIRMATIONS.delete(args.confirmationToken);
+      auditLog({ event: "write-confirmed", tool: ctx.toolName, method: "token" });
+      return null;
     }
-    if (classification.kind === "exec") {
-      await assertExecProcIsReadOnly(classification.procName);
+    throw new Error("confirmationToken is invalid, expired, or was issued for a different statement/parameters/connection.");
+  }
+
+  const preview = await buildWritePreview(query, params, args.dryRun === true);
+  const elicitable = mode === "elicit" && ctx.server && ctx.server.getClientCapabilities()?.elicitation;
+  if (elicitable && ctx.server) {
+    const summary = formatPreview(query, preview, null);
+    const answer = await ctx.server.elicitInput({
+      message: `${summary}\n\nExecute this statement on connection '${ctx.profile.name}'${ctx.database ? `, database '${ctx.database}'` : ""}?`,
+      requestedSchema: {
+        type: "object",
+        properties: { confirm: { type: "boolean", title: "Execute this write", description: "Run the statement now" } },
+        required: ["confirm"],
+      },
+    });
+    if (answer.action === "accept" && (answer.content as { confirm?: unknown } | undefined)?.confirm === true) {
+      auditLog({ event: "write-confirmed", tool: ctx.toolName, method: "elicitation" });
+      return null;
     }
+    auditLog({ event: "write-declined", tool: ctx.toolName, method: "elicitation", action: answer.action });
+    throw new Error(`The user did not approve the write (${answer.action}). Nothing was executed.`);
+  }
+
+  const token = crypto.randomBytes(16).toString("hex");
+  PENDING_CONFIRMATIONS.set(token, { digest, expires: now + CONFIRMATION_TTL_MS });
+  auditLog({ event: "write-preview", tool: ctx.toolName, query: truncateForLog(query) });
+  return formatPreview(query, preview, token);
+}
+
+// ---------------------------------------------------------------------------
+// mssql_query
+// ---------------------------------------------------------------------------
+async function handleMssqlQuery(args: QueryArgs): Promise<string> {
+  const { query } = args;
+  const response_format = parseFormat(args.response_format, "json");
+  const limit = coerceInt(args.maxRows, "maxRows", { min: 1, max: 1000, fallback: 100 });
+  const offset = coerceInt(args.offset, "offset", { min: 0, max: 10_000_000, fallback: 0 });
+  const params = parseParameters(args.parameters);
+
+  const guard = await guardStatement(query, params);
+
+  if (!guard.isRead) {
+    if (args.preview === true) {
+      return formatPreview(query, await buildWritePreview(query, params, args.dryRun === true), null);
+    }
+    const pending = await confirmWrite(query, params, args);
+    if (pending !== null) return pending;
   }
 
   const started = Date.now();
-  const { columns, rows: page, scanned, hasMore, totalKnown } = await streamQueryPage(
+  const { columns, rows: page, scanned, hasMore, totalKnown, additional, rowsAffected } = await streamQueryPage(
     query,
     offset,
-    limit
+    limit,
+    params
   );
 
   auditLog({
     event: "query",
-    tool: "mssql_query",
-    mode: READ_ONLY ? "read-only" : "write",
+    tool: currentCtx().toolName ?? "mssql_query",
+    mode: isReadOnly() ? "read-only" : "write",
     query: truncateForLog(query),
+    ...(params.length > 0 ? { parameters: params.map((p) => p.name) } : {}),
     offset,
     limit,
     returnedRows: page.length,
     scannedRows: scanned,
+    ...(!guard.isRead && rowsAffected > 0 ? { rowsAffected } : {}),
     truncated: !totalKnown,
     durationMs: Date.now() - started,
   });
@@ -1428,22 +2753,42 @@ async function handleMssqlQuery(args: QueryArgs): Promise<string> {
   // totalCount is only reported when the whole set was actually read; after an
   // early cancel we know the page and that more exist, not the true total.
   const totalCount = totalKnown ? scanned : null;
+  const cols = columns.length > 0 ? columns : Object.keys(page[0] ?? {});
+  // A SELECT's row count is not "rows affected"; report it only for writes.
+  const reportAffected = !guard.isRead && rowsAffected > 0;
+
+  if (response_format === "csv") {
+    const parts = [toCsv(page, cols)];
+    for (const set of additional) parts.push("", toCsv(set.rows, set.columns));
+    return parts.join("\r\n");
+  }
 
   if (response_format === "markdown") {
+    const out: string[] = [];
     if (page.length === 0) {
-      return scanned > 0
-        ? `_No rows at offset ${offset} (result set has ${scanned} row${scanned === 1 ? "" : "s"})._`
-        : "_No rows returned._";
+      out.push(
+        scanned > 0
+          ? `_No rows at offset ${offset} (result set has ${scanned} row${scanned === 1 ? "" : "s"})._`
+          : columns.length === 0 && rowsAffected > 0
+          ? `_Statement completed: ${rowsAffected} row${rowsAffected === 1 ? "" : "s"} affected._`
+          : "_No rows returned._"
+      );
+    } else {
+      const header = `| ${cols.join(" | ")} |`;
+      const separator = `| ${cols.map(() => "---").join(" | ")} |`;
+      const body = page.map((row) => `| ${cols.map((c) => markdownCell(row[c])).join(" | ")} |`);
+      const range = `${offset + 1}–${offset + page.length}`;
+      const meta = totalKnown
+        ? `\n_Showing rows ${range} of ${totalCount}${hasMore ? " (more available)" : ""}_`
+        : `\n_Showing rows ${range}; more rows available (total not counted — the result set was not read to the end)._`;
+      out.push(header, separator, ...body, meta);
     }
-    const cols = columns.length > 0 ? columns : Object.keys(page[0]);
-    const header = `| ${cols.join(" | ")} |`;
-    const separator = `| ${cols.map(() => "---").join(" | ")} |`;
-    const rows = page.map((row) => `| ${cols.map((c) => String(row[c] ?? "")).join(" | ")} |`);
-    const range = `${offset + 1}–${offset + page.length}`;
-    const meta = totalKnown
-      ? `\n_Showing rows ${range} of ${totalCount}${hasMore ? " (more available)" : ""}_`
-      : `\n_Showing rows ${range}; more rows available (total not counted — the result set was not read to the end)._`;
-    return [header, separator, ...rows, meta].join("\n");
+    additional.forEach((set, i) => {
+      out.push("", `**Result set ${i + 2}** (${set.rowCount} row${set.rowCount === 1 ? "" : "s"}${set.truncated ? `, first ${set.rows.length} shown` : ""})`);
+      out.push(toMarkdownTable(set.rows));
+    });
+    if (reportAffected && page.length > 0) out.push("", `_${rowsAffected} row(s) affected._`);
+    return out.join("\n");
   }
 
   return JSON.stringify(
@@ -1455,235 +2800,248 @@ async function handleMssqlQuery(args: QueryArgs): Promise<string> {
       offset,
       hasMore,
       nextOffset: hasMore ? offset + limit : null,
-      columns: columns.length > 0 ? columns : Object.keys(page[0] ?? {}),
+      columns: cols,
       rows: page,
+      ...(reportAffected ? { rowsAffected } : {}),
+      ...(additional.length > 0 ? { additionalResultSets: additional } : {}),
+      ...(!totalKnown
+        ? { note: "The result was cut off at maxRows, so the total was not counted; page on with offset. Any later result sets in the batch were not read." }
+        : {}),
     },
     null,
     2
   );
 }
 
+// Resolve an optional 'schema.table' / 'db.schema.table' argument into parts,
+// switching the call to the named database (subject to the allow-list) when a
+// database part is given.
+async function withObjectName<T>(raw: string | undefined, fn: (parts: ObjectNameParts | null) => Promise<T>): Promise<T> {
+  if (!raw) return fn(null);
+  const parts = parseObjectName(raw);
+  if (parts.database) return withDatabase(parts.database, () => fn(parts));
+  return fn(parts);
+}
+
 async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
-  const { tableName, response_format = "markdown" } = args;
-  const dbPool = await getPool();
+  const response_format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 500, fallback: 50 });
+  return withObjectName(args.tableName, async (parts) => {
+    const dbPool = await getPool();
+    const schemaFilter = parts?.schema ?? args.schemaName;
+    const request = dbPool.request().input("limit", sql.Int, limit);
+    if (parts) request.input("tableName", sql.NVarChar, parts.name);
+    if (schemaFilter) request.input("schemaName", sql.NVarChar, schemaFilter);
 
-  let query = `
-    SELECT
-      t.TABLE_SCHEMA,
-      t.TABLE_NAME,
-      c.COLUMN_NAME,
-      c.DATA_TYPE,
-      c.CHARACTER_MAXIMUM_LENGTH,
-      c.IS_NULLABLE,
-      CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 'YES' ELSE 'NO' END AS IS_PRIMARY_KEY,
-      CASE WHEN fk.COLUMN_NAME IS NOT NULL THEN 'YES' ELSE 'NO' END AS IS_FOREIGN_KEY,
-      fk.REFERENCED_TABLE_NAME,
-      fk.REFERENCED_COLUMN_NAME
-    FROM INFORMATION_SCHEMA.TABLES t
-    INNER JOIN INFORMATION_SCHEMA.COLUMNS c
-      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA
-      AND t.TABLE_NAME = c.TABLE_NAME
-    LEFT JOIN (
-      SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
-      FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
-      INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
-        ON tc.CONSTRAINT_SCHEMA = ku.CONSTRAINT_SCHEMA
-        AND tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME
-      WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-    ) pk ON c.TABLE_SCHEMA = pk.TABLE_SCHEMA
-      AND c.TABLE_NAME = pk.TABLE_NAME
-      AND c.COLUMN_NAME = pk.COLUMN_NAME
-    LEFT JOIN (
+    const filters = `t.TABLE_TYPE = 'BASE TABLE'${parts ? " AND t.TABLE_NAME = @tableName" : ""}${schemaFilter ? " AND t.TABLE_SCHEMA = @schemaName" : ""}`;
+    const query = `
+      WITH tbl AS (
+        SELECT TOP (@limit) t.TABLE_SCHEMA, t.TABLE_NAME
+        FROM INFORMATION_SCHEMA.TABLES t
+        WHERE ${filters}
+        ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME
+      )
       SELECT
-        ku.TABLE_SCHEMA,
-        ku.TABLE_NAME,
-        ku.COLUMN_NAME,
-        ku2.TABLE_NAME AS REFERENCED_TABLE_NAME,
-        ku2.COLUMN_NAME AS REFERENCED_COLUMN_NAME
-      FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
-      INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
-        ON rc.CONSTRAINT_SCHEMA = ku.CONSTRAINT_SCHEMA
-        AND rc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME
-      INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku2
-        ON rc.UNIQUE_CONSTRAINT_SCHEMA = ku2.CONSTRAINT_SCHEMA
-        AND rc.UNIQUE_CONSTRAINT_NAME = ku2.CONSTRAINT_NAME
-    ) fk ON c.TABLE_SCHEMA = fk.TABLE_SCHEMA
-      AND c.TABLE_NAME = fk.TABLE_NAME
-      AND c.COLUMN_NAME = fk.COLUMN_NAME
-    WHERE t.TABLE_TYPE = 'BASE TABLE'
-  `;
+        t.TABLE_SCHEMA,
+        t.TABLE_NAME,
+        c.COLUMN_NAME,
+        c.DATA_TYPE,
+        c.CHARACTER_MAXIMUM_LENGTH,
+        c.NUMERIC_PRECISION,
+        c.NUMERIC_SCALE,
+        c.IS_NULLABLE,
+        c.COLUMN_DEFAULT,
+        CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 'YES' ELSE 'NO' END AS IS_PRIMARY_KEY,
+        CASE WHEN fk.COLUMN_NAME IS NOT NULL THEN 'YES' ELSE 'NO' END AS IS_FOREIGN_KEY,
+        fk.REFERENCED_SCHEMA_NAME,
+        fk.REFERENCED_TABLE_NAME,
+        fk.REFERENCED_COLUMN_NAME
+      FROM tbl t
+      INNER JOIN INFORMATION_SCHEMA.COLUMNS c
+        ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+      LEFT JOIN (
+        SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
+        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+        INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+          ON tc.CONSTRAINT_SCHEMA = ku.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME
+        WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+      ) pk ON c.TABLE_SCHEMA = pk.TABLE_SCHEMA AND c.TABLE_NAME = pk.TABLE_NAME AND c.COLUMN_NAME = pk.COLUMN_NAME
+      LEFT JOIN (
+        SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME,
+          ku2.TABLE_SCHEMA AS REFERENCED_SCHEMA_NAME, ku2.TABLE_NAME AS REFERENCED_TABLE_NAME, ku2.COLUMN_NAME AS REFERENCED_COLUMN_NAME
+        FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+        INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+          ON rc.CONSTRAINT_SCHEMA = ku.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME
+        INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku2
+          ON rc.UNIQUE_CONSTRAINT_SCHEMA = ku2.CONSTRAINT_SCHEMA AND rc.UNIQUE_CONSTRAINT_NAME = ku2.CONSTRAINT_NAME
+          AND ku.ORDINAL_POSITION = ku2.ORDINAL_POSITION
+      ) fk ON c.TABLE_SCHEMA = fk.TABLE_SCHEMA AND c.TABLE_NAME = fk.TABLE_NAME AND c.COLUMN_NAME = fk.COLUMN_NAME
+      ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION;
 
-  if (tableName) {
-    query += ` AND t.TABLE_NAME = @tableName`;
-  }
+      SELECT COUNT(*) AS total_tables FROM INFORMATION_SCHEMA.TABLES t WHERE ${filters};
+    `;
 
-  query += ` ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION`;
+    const result = await request.query(query);
+    const recordsets = result.recordsets as unknown as Array<Array<Record<string, any>>>;
+    const totalTables: number = recordsets[1]?.[0]?.total_tables ?? 0;
+    const rows = (recordsets[0] ?? []).filter(
+      (r) => tableVisibleUnderPolicy(r.TABLE_SCHEMA, r.TABLE_NAME) && columnVisibleUnderPolicy(r.TABLE_SCHEMA, r.TABLE_NAME, r.COLUMN_NAME)
+    );
 
-  const request = dbPool.request();
-  if (tableName) {
-    request.input("tableName", sql.VarChar, tableName);
-  }
-
-  const result = await request.query(query);
-
-  if (response_format === "json") {
-    return JSON.stringify(result.recordset, null, 2);
-  }
-
-  // Markdown: group by table
-  if (result.recordset.length === 0) return "_No tables found._";
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const tables = new Map<string, any[]>();
-  for (const row of result.recordset) {
-    const key = `${row.TABLE_SCHEMA}.${row.TABLE_NAME}`;
-    if (!tables.has(key)) tables.set(key, []);
-    tables.get(key)!.push(row);
-  }
-
-  const sections: string[] = [];
-  for (const [tableName, cols] of tables) {
-    sections.push(`### ${tableName}`);
-    sections.push("| Column | Type | Nullable | PK | FK | References |");
-    sections.push("| --- | --- | --- | --- | --- | --- |");
-    for (const col of cols) {
-      const type = col.CHARACTER_MAXIMUM_LENGTH
-        ? `${col.DATA_TYPE}(${col.CHARACTER_MAXIMUM_LENGTH})`
-        : col.DATA_TYPE;
-      const ref = col.REFERENCED_TABLE_NAME
-        ? `${col.REFERENCED_TABLE_NAME}.${col.REFERENCED_COLUMN_NAME}`
-        : "";
-      sections.push(`| ${col.COLUMN_NAME} | ${type} | ${col.IS_NULLABLE} | ${col.IS_PRIMARY_KEY} | ${col.IS_FOREIGN_KEY} | ${ref} |`);
+    const tables = new Map<string, Array<Record<string, any>>>();
+    for (const row of rows) {
+      const key = `${row.TABLE_SCHEMA}.${row.TABLE_NAME}`;
+      if (!tables.has(key)) tables.set(key, []);
+      tables.get(key)!.push(row);
     }
-    sections.push("");
-  }
+    const truncated = totalTables > limit;
 
-  return sections.join("\n");
+    if (response_format === "json") {
+      return JSON.stringify({ totalTables, returnedTables: tables.size, truncated, columns: rows }, null, 2);
+    }
+    if (rows.length === 0) return parts ? `_Table '${args.tableName}' not found (or not visible to this connection)._` : "_No tables found._";
+
+    const sections: string[] = [];
+    for (const [name, cols] of tables) {
+      sections.push(`### ${name}`);
+      sections.push("| Column | Type | Nullable | Default | PK | FK | References |");
+      sections.push("| --- | --- | --- | --- | --- | --- | --- |");
+      for (const col of cols) {
+        const type =
+          col.CHARACTER_MAXIMUM_LENGTH === -1
+            ? `${col.DATA_TYPE}(max)`
+            : col.CHARACTER_MAXIMUM_LENGTH
+            ? `${col.DATA_TYPE}(${col.CHARACTER_MAXIMUM_LENGTH})`
+            : col.DATA_TYPE === "decimal" || col.DATA_TYPE === "numeric"
+            ? `${col.DATA_TYPE}(${col.NUMERIC_PRECISION},${col.NUMERIC_SCALE})`
+            : col.DATA_TYPE;
+        const ref = col.REFERENCED_TABLE_NAME
+          ? `${col.REFERENCED_SCHEMA_NAME}.${col.REFERENCED_TABLE_NAME}.${col.REFERENCED_COLUMN_NAME}`
+          : "";
+        sections.push(
+          `| ${col.COLUMN_NAME} | ${type} | ${col.IS_NULLABLE} | ${markdownCell(col.COLUMN_DEFAULT ?? "")} | ${col.IS_PRIMARY_KEY} | ${col.IS_FOREIGN_KEY} | ${ref} |`
+        );
+      }
+      sections.push("");
+    }
+    if (truncated) {
+      sections.push(`_Showing ${tables.size} of ${totalTables} tables (limit ${limit}). Pass tableName, schemaName or a higher limit (max 500)._`);
+    }
+    return sections.join("\n");
+  });
 }
 
 async function handleMssqlGetStoredProcedures(args: StoredProcedureArgs): Promise<string> {
-  const { procedureName, response_format = "markdown" } = args;
-  const dbPool = await getPool();
+  const response_format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 500, fallback: 50 });
+  return withObjectName(args.procedureName, async (parts) => {
+    // Definitions are large; include them by default only for a specific procedure.
+    const includeDefinition = args.includeDefinition ?? Boolean(parts);
+    const dbPool = await getPool();
+    const request = dbPool.request().input("limit", sql.Int, limit);
+    if (parts) request.input("procedureName", sql.NVarChar, parts.name);
+    if (parts?.schema) request.input("schemaName", sql.NVarChar, parts.schema);
 
-  // Single query joining procedures with their parameters (fixes N+1)
-  let query = `
-    SELECT
-      r.ROUTINE_SCHEMA,
-      r.ROUTINE_NAME,
-      r.ROUTINE_TYPE,
-      r.CREATED,
-      r.LAST_ALTERED,
-      r.ROUTINE_DEFINITION,
-      p.PARAMETER_NAME,
-      p.DATA_TYPE,
-      p.PARAMETER_MODE,
-      p.CHARACTER_MAXIMUM_LENGTH,
-      p.ORDINAL_POSITION
-    FROM INFORMATION_SCHEMA.ROUTINES r
-    LEFT JOIN INFORMATION_SCHEMA.PARAMETERS p
-      ON r.ROUTINE_SCHEMA = p.SPECIFIC_SCHEMA
-      AND r.ROUTINE_NAME = p.SPECIFIC_NAME
-    WHERE r.ROUTINE_TYPE = 'PROCEDURE'
-  `;
+    // sys.sql_modules / OBJECT_DEFINITION return the FULL nvarchar(max)
+    // definition; INFORMATION_SCHEMA.ROUTINES.ROUTINE_DEFINITION (used before)
+    // silently cuts every definition at 4000 characters.
+    const where = `p.type IN ('P', 'PC')${parts ? " AND p.name = @procedureName" : ""}${parts?.schema ? " AND s.name = @schemaName" : ""}`;
+    const result = await request.query(`
+      WITH procs AS (
+        SELECT TOP (@limit) p.object_id, s.name AS schema_name, p.name AS procedure_name, p.create_date, p.modify_date
+        FROM sys.procedures p
+        INNER JOIN sys.schemas s ON s.schema_id = p.schema_id
+        WHERE ${where}
+        ORDER BY s.name, p.name
+      )
+      SELECT
+        pr.schema_name, pr.procedure_name,
+        CONVERT(varchar(19), pr.create_date, 120) AS created,
+        CONVERT(varchar(19), pr.modify_date, 120) AS last_altered,
+        ${includeDefinition ? "OBJECT_DEFINITION(pr.object_id)" : "CAST(NULL AS nvarchar(max))"} AS definition,
+        prm.name AS parameter_name,
+        TYPE_NAME(prm.user_type_id) AS data_type,
+        prm.max_length, prm.precision, prm.scale,
+        prm.is_output, prm.has_default_value, prm.parameter_id
+      FROM procs pr
+      LEFT JOIN sys.parameters prm ON prm.object_id = pr.object_id AND prm.parameter_id > 0
+      ORDER BY pr.schema_name, pr.procedure_name, prm.parameter_id;
 
-  if (procedureName) {
-    query += ` AND r.ROUTINE_NAME = @procedureName`;
-  }
+      SELECT COUNT(*) AS total FROM sys.procedures p INNER JOIN sys.schemas s ON s.schema_id = p.schema_id WHERE ${where};
+    `);
+    const recordsets = result.recordsets as unknown as Array<Array<Record<string, any>>>;
+    const total: number = recordsets[1]?.[0]?.total ?? 0;
 
-  query += ` ORDER BY r.ROUTINE_SCHEMA, r.ROUTINE_NAME, p.ORDINAL_POSITION`;
-
-  const request = dbPool.request();
-  if (procedureName) {
-    request.input("procedureName", sql.VarChar, procedureName);
-  }
-
-  const result = await request.query(query);
-
-  // Group rows by procedure
-  type ProcRecord = {
-    ROUTINE_SCHEMA: string;
-    ROUTINE_NAME: string;
-    ROUTINE_TYPE: string;
-    CREATED: Date;
-    LAST_ALTERED: Date;
-    ROUTINE_DEFINITION: string;
-    PARAMETERS: Array<{
-      PARAMETER_NAME: string;
-      DATA_TYPE: string;
-      PARAMETER_MODE: string;
-      CHARACTER_MAXIMUM_LENGTH: number | null;
-    }>;
-  };
-
-  const procMap = new Map<string, ProcRecord>();
-  for (const row of result.recordset) {
-    const key = `${row.ROUTINE_SCHEMA}.${row.ROUTINE_NAME}`;
-    if (!procMap.has(key)) {
-      procMap.set(key, {
-        ROUTINE_SCHEMA: row.ROUTINE_SCHEMA,
-        ROUTINE_NAME: row.ROUTINE_NAME,
-        ROUTINE_TYPE: row.ROUTINE_TYPE,
-        CREATED: row.CREATED,
-        LAST_ALTERED: row.LAST_ALTERED,
-        ROUTINE_DEFINITION: row.ROUTINE_DEFINITION,
-        PARAMETERS: [],
-      });
-    }
-    if (row.PARAMETER_NAME) {
-      procMap.get(key)!.PARAMETERS.push({
-        PARAMETER_NAME: row.PARAMETER_NAME,
-        DATA_TYPE: row.DATA_TYPE,
-        PARAMETER_MODE: row.PARAMETER_MODE,
-        CHARACTER_MAXIMUM_LENGTH: row.CHARACTER_MAXIMUM_LENGTH,
-      });
-    }
-  }
-
-  const procs = Array.from(procMap.values());
-
-  if (response_format === "json") {
-    return JSON.stringify(procs, null, 2);
-  }
-
-  // Markdown output
-  if (procs.length === 0) return "_No stored procedures found._";
-
-  const sections: string[] = [];
-  for (const proc of procs) {
-    sections.push(`### ${proc.ROUTINE_SCHEMA}.${proc.ROUTINE_NAME}`);
-    sections.push(`- **Created**: ${proc.CREATED}`);
-    sections.push(`- **Last Altered**: ${proc.LAST_ALTERED}`);
-    if (proc.PARAMETERS.length > 0) {
-      sections.push("\n**Parameters:**");
-      sections.push("| Name | Type | Mode |");
-      sections.push("| --- | --- | --- |");
-      for (const p of proc.PARAMETERS) {
-        const type = p.CHARACTER_MAXIMUM_LENGTH
-          ? `${p.DATA_TYPE}(${p.CHARACTER_MAXIMUM_LENGTH})`
-          : p.DATA_TYPE;
-        sections.push(`| ${p.PARAMETER_NAME} | ${type} | ${p.PARAMETER_MODE} |`);
+    type ProcRecord = {
+      schema: string;
+      name: string;
+      created: string;
+      lastAltered: string;
+      definition: string | null;
+      parameters: Array<{ name: string; type: string; direction: string; hasDefault: boolean }>;
+    };
+    const procMap = new Map<string, ProcRecord>();
+    for (const row of recordsets[0] ?? []) {
+      const key = `${row.schema_name}.${row.procedure_name}`;
+      if (!procMap.has(key)) {
+        procMap.set(key, {
+          schema: row.schema_name,
+          name: row.procedure_name,
+          created: row.created,
+          lastAltered: row.last_altered,
+          definition: row.definition,
+          parameters: [],
+        });
       }
-    } else {
-      sections.push("_No parameters_");
+      if (row.parameter_name) {
+        const sizeType = ["nvarchar", "nchar"].includes(row.data_type)
+          ? `${row.data_type}(${row.max_length === -1 ? "max" : row.max_length / 2})`
+          : ["varchar", "char", "varbinary", "binary"].includes(row.data_type)
+          ? `${row.data_type}(${row.max_length === -1 ? "max" : row.max_length})`
+          : ["decimal", "numeric"].includes(row.data_type)
+          ? `${row.data_type}(${row.precision},${row.scale})`
+          : row.data_type;
+        procMap.get(key)!.parameters.push({
+          name: row.parameter_name,
+          type: sizeType,
+          direction: row.is_output ? "OUTPUT" : "IN",
+          hasDefault: Boolean(row.has_default_value),
+        });
+      }
     }
-    if (proc.ROUTINE_DEFINITION) {
-      sections.push("\n**Definition:**");
-      sections.push("```sql");
-      sections.push(proc.ROUTINE_DEFINITION);
-      sections.push("```");
-    }
-    sections.push("");
-  }
+    const procs = [...procMap.values()];
 
-  return sections.join("\n");
+    if (response_format === "json") {
+      return JSON.stringify({ total, returned: procs.length, truncated: total > limit, procedures: procs }, null, 2);
+    }
+    if (procs.length === 0) return "_No stored procedures found._";
+
+    const sections: string[] = [];
+    for (const proc of procs) {
+      sections.push(`### ${proc.schema}.${proc.name}`);
+      sections.push(`- **Created**: ${proc.created}  •  **Last altered**: ${proc.lastAltered}`);
+      if (proc.parameters.length > 0) {
+        sections.push("", "| Parameter | Type | Direction |", "| --- | --- | --- |");
+        for (const p of proc.parameters) sections.push(`| ${p.name} | ${p.type} | ${p.direction}${p.hasDefault ? " (has default)" : ""} |`);
+      } else {
+        sections.push("_No parameters_");
+      }
+      if (proc.definition) sections.push("", "**Definition:**", "```sql", proc.definition, "```");
+      sections.push("");
+    }
+    if (total > limit) sections.push(`_Showing ${procs.length} of ${total} procedures (limit ${limit})._`);
+    if (!includeDefinition) sections.push("_Definitions omitted when listing; pass procedureName (or includeDefinition: true) to see them._");
+    return sections.join("\n");
+  });
 }
 
 async function handleMssqlMonitorLocks(args: MonitorLocksArgs): Promise<string> {
-  const { response_format = "markdown" } = args;
+  const response_format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 5000, fallback: 200 });
   const dbPool = await getPool();
 
   const query = `
-    SELECT
+    SELECT TOP (@limit)
       tl.request_session_id AS session_id,
       es.login_name,
       es.host_name,
@@ -1696,7 +3054,8 @@ async function handleMssqlMonitorLocks(args: MonitorLocksArgs): Promise<string> 
       wt.wait_type,
       er.blocking_session_id,
       er.wait_time AS request_wait_time,
-      st.text AS query_text
+      st.text AS query_text,
+      COUNT(*) OVER () AS total_locks
     FROM sys.dm_tran_locks tl
     LEFT JOIN sys.dm_exec_sessions es
       ON tl.request_session_id = es.session_id
@@ -1712,23 +3071,24 @@ async function handleMssqlMonitorLocks(args: MonitorLocksArgs): Promise<string> 
     ORDER BY wt.wait_duration_ms DESC, tl.request_session_id
   `;
 
-  const result = await dbPool.request().query(query);
-  const locks = result.recordset;
+  const result = await dbPool.request().input("limit", sql.Int, limit).query(query);
+  const locks = result.recordset.map(({ total_locks, ...rest }) => rest);
+  const total: number = result.recordset[0]?.total_locks ?? 0;
 
   if (response_format === "json") {
-    return JSON.stringify({ lockCount: locks.length, locks }, null, 2);
+    return JSON.stringify({ lockCount: total, returned: locks.length, truncated: total > locks.length, locks }, null, 2);
   }
 
   if (locks.length === 0) return "_No active locks found._";
 
   const lines = [
-    `**Active Locks: ${locks.length}**\n`,
+    `**Active Locks: ${total}**${total > locks.length ? ` (showing ${locks.length}, waiting longest first)` : ""}\n`,
     "| Session | Login | Host | DB | Resource | Lock Mode | Status | Wait (ms) | Blocking |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const l of locks) {
     lines.push(
-      `| ${l.session_id} | ${l.login_name ?? ""} | ${l.host_name ?? ""} | ${l.database_name ?? ""} | ${l.resource_type} ${l.resource_description ?? ""} | ${l.lock_mode} | ${l.request_status} | ${l.wait_duration_ms ?? 0} | ${l.blocking_session_id ?? "none"} |`
+      `| ${l.session_id} | ${l.login_name ?? ""} | ${l.host_name ?? ""} | ${l.database_name ?? ""} | ${l.resource_type} ${markdownCell(l.resource_description ?? "")} | ${l.lock_mode} | ${l.request_status} | ${l.wait_duration_ms ?? 0} | ${l.blocking_session_id ?? "none"} |`
     );
   }
   return lines.join("\n");
@@ -1777,10 +3137,24 @@ async function handleMssqlMonitorUsage(args: MonitorUsageArgs): Promise<string> 
     ORDER BY buffer_cache_mb DESC
   `;
 
+  // Azure SQL Database: no server-wide buffer DMV for a database login, but
+  // sys.dm_db_resource_stats gives this database's CPU/IO/memory/workers as a
+  // percentage of its service-tier limits (15-second samples, last hour).
+  const version = await getServerVersionInfo();
+  const azureDb = version.editionClass === "Azure SQL Database";
+  const resourceQuery = `
+    SELECT TOP 20
+      CONVERT(varchar(19), end_time, 120) AS end_time_utc,
+      avg_cpu_percent, avg_data_io_percent, avg_log_write_percent,
+      avg_memory_usage_percent, max_worker_percent, max_session_percent
+    FROM sys.dm_db_resource_stats
+    ORDER BY end_time DESC
+  `;
+
   const [statsResult, topQueriesResult, memoryResult] = await Promise.all([
     dbPool.request().query(statsQuery),
     dbPool.request().input("topQueries", sql.Int, topQueries).query(topQueriesQuery),
-    dbPool.request().query(memoryQuery),
+    dbPool.request().query(azureDb ? resourceQuery : memoryQuery),
   ]);
 
   const stats = statsResult.recordset[0];
@@ -1788,20 +3162,33 @@ async function handleMssqlMonitorUsage(args: MonitorUsageArgs): Promise<string> 
   const memory = memoryResult.recordset;
 
   if (response_format === "json") {
-    return JSON.stringify({ stats, topQueries: queries, memoryUsage: memory }, null, 2);
+    return JSON.stringify(
+      azureDb
+        ? { server: compatibilityNote(version), stats, topQueries: queries, resourceStats: memory }
+        : { stats, topQueries: queries, memoryUsage: memory },
+      null,
+      2
+    );
   }
 
   const lines: string[] = [];
 
   lines.push("## Database Resource Usage\n");
+  if (azureDb) {
+    lines.push("### Azure SQL Database resource usage (% of service-tier limit, most recent first)");
+    lines.push(toMarkdownTable(memory, "_No resource samples yet._"));
+    lines.push("");
+  }
   lines.push("### Session Stats");
   lines.push(`- Active user sessions: **${stats.active_sessions}**`);
   lines.push(`- Active requests: **${stats.active_requests}**`);
   lines.push(`- Blocked sessions: **${stats.blocked_sessions}**`);
   lines.push(`- Total CPU time (ms): **${stats.total_cpu_time ?? 0}**`);
 
-  lines.push("\n### Buffer Cache Usage");
-  if (memory.length === 0) {
+  if (!azureDb) lines.push("\n### Buffer Cache Usage");
+  if (azureDb) {
+    // resource stats already rendered above
+  } else if (memory.length === 0) {
     lines.push("_No data available._");
   } else {
     lines.push("| Database | Buffer Cache (MB) |");
@@ -1843,22 +3230,52 @@ function toMarkdownTable(rows: any[], emptyMessage = "_No rows._"): string {
   return lines.join("\n");
 }
 
-// Validate and safely bracket-quote a (possibly schema-qualified) table name.
-// Throws if any part contains characters outside a conservative identifier set.
-function quoteTableName(tableName: string): string {
-  const parts = tableName
+// Split and validate a 1-, 2- or 3-part object name ('Table', 'schema.Table',
+// 'database.schema.Table'). Each part may be [bracketed]. The identifier
+// character set is Unicode-aware — SQL Server object names are routinely Thai,
+// Japanese, accented Latin, etc. — but still excludes every character that
+// could break out of a [bracketed] identifier or start a new statement
+// (quotes, ';', ']', brackets, control characters).
+interface ObjectNameParts {
+  database?: string;
+  schema?: string;
+  name: string;
+}
+
+const IDENTIFIER_PART_RE = /^[\p{L}\p{M}_#@][\p{L}\p{M}\p{N}_ $#@-]*$/u;
+
+function parseObjectName(objectName: string): ObjectNameParts {
+  if (typeof objectName !== "string" || objectName.trim() === "") {
+    throw new Error("A table name is required.");
+  }
+  const parts = objectName
     .split(".")
-    .map((p) => p.trim().replace(/^\[|\]$/g, ""))
-    .filter((p) => p.length > 0);
-  if (parts.length === 0 || parts.length > 2) {
-    throw new Error(`Invalid table name '${tableName}'. Use 'Table' or 'schema.Table'.`);
+    .map((p) => p.trim().replace(/^\[|\]$/g, ""));
+  if (parts.length > 3 || parts.some((p) => p.length === 0)) {
+    throw new Error(
+      `Invalid table name '${objectName}'. Use 'Table', 'schema.Table' or 'database.schema.Table'.`
+    );
   }
   for (const part of parts) {
-    if (!/^[A-Za-z_][A-Za-z0-9_ $#-]*$/.test(part)) {
+    if (!IDENTIFIER_PART_RE.test(part)) {
       throw new Error(`Invalid identifier '${part}' in table name.`);
     }
   }
-  return parts.map((p) => `[${p}]`).join(".");
+  if (parts.length === 3) return { database: parts[0], schema: parts[1], name: parts[2] };
+  if (parts.length === 2) return { schema: parts[0], name: parts[1] };
+  return { name: parts[0] };
+}
+
+// Validate and safely bracket-quote a table name. A database part, if present,
+// is NOT included: callers route to that database through the connection
+// layer (so database allow-lists and policies apply) instead of emitting a
+// cross-database three-part reference.
+function quoteTableName(tableName: string): string {
+  const p = parseObjectName(tableName);
+  return [p.schema, p.name]
+    .filter((x): x is string => !!x)
+    .map((x) => `[${x}]`)
+    .join(".");
 }
 
 async function handleTestConnection(args: TestConnectionArgs): Promise<string> {
@@ -1885,7 +3302,8 @@ async function handleTestConnection(args: TestConnectionArgs): Promise<string> {
     version_name: versionName,
     edition_class: editionClass,
     edition_note: EDITION_NOTES[editionClass],
-    server_mode: READ_ONLY ? "read-only" : "write",
+    server_mode: isReadOnly() ? "read-only" : "write",
+    connection: currentProfile().name,
     tools_supported: row.major >= MIN_SUPPORTED_MAJOR || editionClass.startsWith("Azure"),
   };
 
@@ -1908,31 +3326,53 @@ async function handleTestConnection(args: TestConnectionArgs): Promise<string> {
 }
 
 async function handleListDatabases(args: ListDatabasesArgs): Promise<string> {
-  const { response_format = "markdown" } = args;
-  const dbPool = await getPool();
-  const result = await dbPool.request().query(`
+  const response_format = parseFormat(args.response_format, "markdown");
+  const listQuery = `
     SELECT
       name,
       database_id,
       state_desc,
       recovery_model_desc,
       compatibility_level,
-      CONVERT(varchar(19), create_date, 120) AS create_date
+      CONVERT(varchar(19), create_date, 120) AS create_date,
+      HAS_DBACCESS(name) AS has_access
     FROM sys.databases
     ORDER BY name
-  `);
-  if (response_format === "json") return JSON.stringify(result.recordset, null, 2);
-  return toMarkdownTable(result.recordset, "_No databases visible to this login._");
+  `;
+  const version = await getServerVersionInfo();
+  let rows: Array<Record<string, any>> = (await (await getPool()).request().query(listQuery)).recordset;
+  let note: string | null = null;
+  // On Azure SQL Database a user database only sees itself and master in
+  // sys.databases; the logical server's full list lives in master. Ask master
+  // when the connection may use it.
+  if (version.editionClass === "Azure SQL Database" && databaseAllowed("master")) {
+    try {
+      rows = await withDatabase("master", async () => (await (await getPool()).request().query(listQuery)).recordset);
+      note = "Azure SQL Database: listed from the logical server's master database.";
+    } catch (err) {
+      note = `Azure SQL Database: only the current database and master are visible from here (reading master failed: ${describeError(err)}).`;
+    }
+  }
+  const allowed = currentProfile().allowedDatabases;
+  if (allowed) {
+    const set = new Set(allowed.map((d) => d.toLowerCase()));
+    rows = rows.filter((r) => set.has(String(r.name).toLowerCase()));
+  }
+  if (response_format === "json") return JSON.stringify(note ? { note, databases: rows } : rows, null, 2);
+  const table = renderRows(rows, response_format, "_No databases visible to this login._");
+  return note && response_format === "markdown" ? `${table}\n\n_${note}_` : table;
 }
 
 async function handleListTables(args: ListTablesArgs): Promise<string> {
-  const { schemaName, response_format = "markdown" } = args;
+  const response_format = parseFormat(args.response_format, "markdown");
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 5000, fallback: 500 });
+  const { schemaName } = args;
   const dbPool = await getPool();
-  const request = dbPool.request();
-  if (schemaName) request.input("schemaName", sql.VarChar, schemaName);
+  const request = dbPool.request().input("limit", sql.Int, limit);
+  if (schemaName) request.input("schemaName", sql.NVarChar, schemaName);
 
   const result = await request.query(`
-    SELECT
+    SELECT TOP (@limit)
       s.name AS schema_name,
       t.name AS table_name,
       SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END) AS row_count,
@@ -1945,87 +3385,127 @@ async function handleListTables(args: ListTablesArgs): Promise<string> {
     GROUP BY s.name, t.name
     ORDER BY s.name, t.name
   `);
-  if (response_format === "json") return JSON.stringify(result.recordset, null, 2);
-  return toMarkdownTable(result.recordset, "_No tables found._");
+  const rows = result.recordset.filter((r: Record<string, any>) => tableVisibleUnderPolicy(r.schema_name, r.table_name));
+  if (response_format === "json") return JSON.stringify(rows, null, 2);
+  const out = renderRows(rows, response_format, "_No tables found._");
+  return response_format === "markdown" && result.recordset.length === limit
+    ? `${out}\n\n_Showing the first ${limit} tables; pass schemaName or a higher limit._`
+    : out;
 }
 
 async function handleSampleData(args: SampleDataArgs): Promise<string> {
-  const { tableName, response_format = "markdown" } = args;
+  const response_format = parseFormat(args.response_format, "markdown");
   const top = coerceInt(args.rows, "rows", { min: 1, max: 100, fallback: 10 });
-  const quoted = quoteTableName(tableName);
+  return withObjectName(args.tableName, async (parts) => {
+    if (!parts) throw new Error("tableName is required.");
+    const quoted = quoteTableName(args.tableName);
+    let selectList = "*";
+    // With column restrictions in force, select only the columns the caller
+    // may see instead of failing on SELECT *.
+    if (currentProfile().policy?.denyColumns.length) {
+      const colResult = await (await getPool())
+        .request()
+        .input("obj", sql.NVarChar, quoted)
+        .query("SELECT name, OBJECT_SCHEMA_NAME(object_id) AS schema_name FROM sys.columns WHERE object_id = OBJECT_ID(@obj) ORDER BY column_id");
+      const visible = colResult.recordset.filter((c: Record<string, any>) => columnVisibleUnderPolicy(c.schema_name, parts.name, c.name));
+      if (visible.length === 0) throw new Error(`No columns of ${quoted} are visible under the access policy.`);
+      selectList = visible.map((c: Record<string, any>) => `[${String(c.name).replace(/\]/g, "]]")}]`).join(", ");
+    }
+    const statement = `SELECT TOP (${top}) ${selectList} FROM ${quoted}`;
+    await guardStatement(statement, []);
+    const dbPool = await getPool();
+    const result = await dbPool.request().query(statement);
+    const data = result.recordset ?? [];
+    const label = parts.database ? `[${parts.database}].${quoted}` : quoted;
 
-  const dbPool = await getPool();
-  const result = await dbPool.request().query(`SELECT TOP (${top}) * FROM ${quoted}`);
-  const data = result.recordset ?? [];
-
-  if (response_format === "json") {
-    return JSON.stringify({ table: tableName, rows: data.length, data }, null, 2);
-  }
-  return [`**Sample of ${quoted}** (${data.length} rows)`, "", toMarkdownTable(data)].join("\n");
+    if (response_format === "json") return JSON.stringify({ table: args.tableName, rows: data.length, data }, null, 2);
+    if (response_format === "csv") return toCsv(data, Object.keys(result.recordset?.columns ?? data[0] ?? {}));
+    return [`**Sample of ${label}** (${data.length} rows)`, "", toMarkdownTable(data)].join("\n");
+  });
 }
 
 async function handleGetRelationships(args: GetRelationshipsArgs): Promise<string> {
-  const { tableName, response_format = "markdown" } = args;
-  const dbPool = await getPool();
-  const request = dbPool.request();
-  if (tableName) request.input("tableName", sql.VarChar, tableName);
+  const response_format = parseFormat(args.response_format, "markdown");
+  return withObjectName(args.tableName, async (parts) => {
+    const dbPool = await getPool();
+    const request = dbPool.request();
+    if (parts) request.input("tableName", sql.NVarChar, parts.name);
+    if (parts?.schema) request.input("schemaName", sql.NVarChar, parts.schema);
+    const tableFilter = parts
+      ? `WHERE ((t1.name = @tableName${parts.schema ? " AND sch1.name = @schemaName" : ""}) OR (t2.name = @tableName${parts.schema ? " AND sch2.name = @schemaName" : ""}))`
+      : "";
 
-  const result = await request.query(`
-    SELECT
-      fk.name AS constraint_name,
-      sch1.name + '.' + t1.name AS from_table,
-      c1.name AS from_column,
-      sch2.name + '.' + t2.name AS to_table,
-      c2.name AS to_column,
-      fk.delete_referential_action_desc AS on_delete,
-      fk.update_referential_action_desc AS on_update
-    FROM sys.foreign_keys fk
-    INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
-    INNER JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id
-    INNER JOIN sys.schemas sch1 ON t1.schema_id = sch1.schema_id
-    INNER JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id
-    INNER JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id
-    INNER JOIN sys.schemas sch2 ON t2.schema_id = sch2.schema_id
-    INNER JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id
-    ${tableName ? "WHERE t1.name = @tableName OR t2.name = @tableName" : ""}
-    ORDER BY sch1.name, t1.name, fk.name
-  `);
-  if (response_format === "json") return JSON.stringify(result.recordset, null, 2);
-  return toMarkdownTable(result.recordset, "_No foreign key relationships found._");
+    const result = await request.query(`
+      SELECT
+        fk.name AS constraint_name,
+        sch1.name + '.' + t1.name AS from_table,
+        c1.name AS from_column,
+        sch2.name + '.' + t2.name AS to_table,
+        c2.name AS to_column,
+        fk.delete_referential_action_desc AS on_delete,
+        fk.update_referential_action_desc AS on_update,
+        sch1.name AS from_schema, t1.name AS from_name, sch2.name AS to_schema, t2.name AS to_name
+      FROM sys.foreign_keys fk
+      INNER JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+      INNER JOIN sys.tables t1 ON fkc.parent_object_id = t1.object_id
+      INNER JOIN sys.schemas sch1 ON t1.schema_id = sch1.schema_id
+      INNER JOIN sys.columns c1 ON fkc.parent_object_id = c1.object_id AND fkc.parent_column_id = c1.column_id
+      INNER JOIN sys.tables t2 ON fkc.referenced_object_id = t2.object_id
+      INNER JOIN sys.schemas sch2 ON t2.schema_id = sch2.schema_id
+      INNER JOIN sys.columns c2 ON fkc.referenced_object_id = c2.object_id AND fkc.referenced_column_id = c2.column_id
+      ${tableFilter}
+      ORDER BY sch1.name, t1.name, fk.name
+    `);
+    const rows = result.recordset
+      .filter((r: Record<string, any>) => tableVisibleUnderPolicy(r.from_schema, r.from_name) && tableVisibleUnderPolicy(r.to_schema, r.to_name))
+      .map(({ from_schema, from_name, to_schema, to_name, ...rest }: Record<string, any>) => rest);
+    if (response_format === "json") return JSON.stringify(rows, null, 2);
+    return renderRows(rows, response_format, "_No foreign key relationships found._");
+  });
 }
 
 async function handleGetViews(args: GetViewsArgs): Promise<string> {
-  const { viewName, response_format = "markdown" } = args;
-  const dbPool = await getPool();
-  const request = dbPool.request();
-  if (viewName) request.input("viewName", sql.VarChar, viewName);
+  const response_format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 500, fallback: 50 });
+  return withObjectName(args.viewName, async (parts) => {
+    const includeDefinition = args.includeDefinition ?? true;
+    const dbPool = await getPool();
+    const request = dbPool.request().input("limit", sql.Int, limit);
+    if (parts) request.input("viewName", sql.NVarChar, parts.name);
+    if (parts?.schema) request.input("schemaName", sql.NVarChar, parts.schema);
+    const where = parts ? `WHERE v.name = @viewName${parts.schema ? " AND s.name = @schemaName" : ""}` : "";
 
-  const result = await request.query(`
-    SELECT
-      s.name AS schema_name,
-      v.name AS view_name,
-      CONVERT(varchar(19), v.create_date, 120) AS create_date,
-      CONVERT(varchar(19), v.modify_date, 120) AS modify_date,
-      m.definition
-    FROM sys.views v
-    INNER JOIN sys.schemas s ON v.schema_id = s.schema_id
-    INNER JOIN sys.sql_modules m ON v.object_id = m.object_id
-    ${viewName ? "WHERE v.name = @viewName" : ""}
-    ORDER BY s.name, v.name
-  `);
-  if (response_format === "json") return JSON.stringify(result.recordset, null, 2);
+    const result = await request.query(`
+      SELECT TOP (@limit)
+        s.name AS schema_name,
+        v.name AS view_name,
+        CONVERT(varchar(19), v.create_date, 120) AS create_date,
+        CONVERT(varchar(19), v.modify_date, 120) AS modify_date,
+        ${includeDefinition ? "m.definition" : "CAST(NULL AS nvarchar(max)) AS definition"},
+        COUNT(*) OVER () AS total_views
+      FROM sys.views v
+      INNER JOIN sys.schemas s ON v.schema_id = s.schema_id
+      LEFT JOIN sys.sql_modules m ON v.object_id = m.object_id
+      ${where}
+      ORDER BY s.name, v.name
+    `);
+    const total: number = result.recordset[0]?.total_views ?? 0;
+    const views = result.recordset
+      .filter((v: Record<string, any>) => tableVisibleUnderPolicy(v.schema_name, v.view_name))
+      .map(({ total_views, ...rest }: Record<string, any>) => rest);
+    if (response_format === "json") return JSON.stringify({ total, returned: views.length, truncated: total > limit, views }, null, 2);
 
-  if (result.recordset.length === 0) return "_No views found._";
-  const sections: string[] = [];
-  for (const v of result.recordset) {
-    sections.push(`### ${v.schema_name}.${v.view_name}`);
-    sections.push(`- **Created**: ${v.create_date}  •  **Modified**: ${v.modify_date}`);
-    sections.push("```sql");
-    sections.push(v.definition ?? "-- definition not available");
-    sections.push("```");
-    sections.push("");
-  }
-  return sections.join("\n");
+    if (views.length === 0) return "_No views found._";
+    const sections: string[] = [];
+    for (const v of views) {
+      sections.push(`### ${v.schema_name}.${v.view_name}`);
+      sections.push(`- **Created**: ${v.create_date}  •  **Modified**: ${v.modify_date}`);
+      if (includeDefinition) sections.push("```sql", v.definition ?? "-- definition not available (encrypted or no VIEW DEFINITION)", "```");
+      sections.push("");
+    }
+    if (total > limit) sections.push(`_Showing ${views.length} of ${total} views (limit ${limit})._`);
+    return sections.join("\n");
+  });
 }
 
 async function handleSearchDefinitions(args: SearchDefinitionsArgs): Promise<string> {
@@ -2068,7 +3548,7 @@ async function handleAnalyzeIndexes(args: AnalyzeIndexesArgs): Promise<string> {
   const dbPool = await getPool();
 
   const usageRequest = dbPool.request();
-  if (tableName) usageRequest.input("tableName", sql.VarChar, tableName);
+  if (tableName) usageRequest.input("tableName", sql.NVarChar, tableName);
 
   const usageQuery = `
     SELECT
@@ -2297,7 +3777,7 @@ async function handleIndexFragmentation(args: IndexFragmentationArgs): Promise<s
   const version = await getServerVersionInfo();
 
   const request = dbPool.request().input("minPageCount", sql.Int, minPages);
-  if (tableName) request.input("tableName", sql.VarChar, tableName);
+  if (tableName) request.input("tableName", sql.NVarChar, tableName);
 
   const result = await request.query(`
     SELECT
@@ -2759,15 +4239,65 @@ async function handleGetDeadlocks(args: GetDeadlocksArgs): Promise<string> {
   const dbPool = await getPool();
   const version = await getServerVersionInfo();
 
-  // The system_health XE session (and fn_xe_file_target_read_file on its
-  // files) is not exposed on Azure SQL Database.
+  // Azure SQL Database has no server-scoped system_health session. Deadlocks
+  // are captured instead by DATABASE-scoped Extended Events sessions
+  // (sqlserver.database_xml_deadlock_report); read any running one that has a
+  // ring_buffer target.
   if (version.editionClass === "Azure SQL Database") {
-    const msg =
-      "mssql_get_deadlocks relies on the system_health Extended Events session, which is not available on Azure SQL Database. " +
-      "Use the Azure portal's Intelligent Insights / Query Store, or create a database-scoped Extended Events session capturing 'sqlserver.xml_deadlock_report'.";
-    return response_format === "json"
-      ? JSON.stringify({ server: compatibilityNote(version), supported: false, message: msg }, null, 2)
-      : `⚠️ ${msg}\n\n_Server: ${compatibilityNote(version)}_`;
+    const setupScript = [
+      "CREATE EVENT SESSION [mcp_deadlocks] ON DATABASE",
+      "  ADD EVENT sqlserver.database_xml_deadlock_report",
+      "  ADD TARGET package0.ring_buffer (SET max_memory = 4096);",
+      "ALTER EVENT SESSION [mcp_deadlocks] ON DATABASE STATE = START;",
+    ].join("\n");
+    let azureEvents: Array<{ deadlock_time_utc: unknown; deadlock_xml: string }> = [];
+    let readError: string | null = null;
+    try {
+      const r = await dbPool.request().input("maxEvents", sql.Int, max).query(`
+        SELECT TOP (@maxEvents)
+          xed.value('@timestamp', 'datetime2') AS deadlock_time_utc,
+          CONVERT(nvarchar(max), xed.query('(data[@name="xml_report"]/value/deadlock)[1]')) AS deadlock_xml
+        FROM (
+          SELECT CAST(t.target_data AS xml) AS target_data
+          FROM sys.dm_xe_database_session_targets t
+          INNER JOIN sys.dm_xe_database_sessions s ON s.address = t.event_session_address
+          WHERE t.target_name = 'ring_buffer'
+        ) x
+        CROSS APPLY x.target_data.nodes('RingBufferTarget/event[@name="database_xml_deadlock_report"]') AS e(xed)
+        ORDER BY deadlock_time_utc DESC
+      `);
+      azureEvents = r.recordset;
+    } catch (err) {
+      readError = describeError(err);
+    }
+    const events = azureEvents.map((row) => ({ deadlock_time_utc: row.deadlock_time_utc, ...summarizeDeadlockXml(row.deadlock_xml ?? ""), deadlock_xml: row.deadlock_xml ?? "" }));
+    if (response_format === "json") {
+      return JSON.stringify(
+        { server: compatibilityNote(version), source: "database-scoped XE (ring_buffer)", eventCount: events.length, events, ...(readError ? { error: readError } : {}), ...(events.length === 0 ? { setupScript } : {}) },
+        null,
+        2
+      );
+    }
+    const lines = [`_Server: ${compatibilityNote(version)} • Source: database-scoped Extended Events_`, ""];
+    if (readError) lines.push(`⚠️ Could not read database-scoped XE sessions: ${readError} (needs VIEW DATABASE STATE).`, "");
+    if (events.length === 0) {
+      lines.push(
+        "✅ **No deadlock events found in any database-scoped Extended Events ring buffer.**",
+        "",
+        "Azure SQL Database has no system_health session. To capture deadlocks, an administrator can create a database-scoped session once:",
+        "```sql",
+        setupScript,
+        "```"
+      );
+      return lines.join("\n");
+    }
+    lines.push(`## 💀 ${events.length} deadlock event(s) (most recent first)`);
+    events.forEach((e, i) => {
+      lines.push("", `### ${i + 1}. Deadlock at ${e.deadlock_time_utc} (UTC)`);
+      lines.push(`- **Victim process(es)**: ${e.victims.length > 0 ? e.victims.join(", ") : "unknown"}`);
+      for (const p of e.processes) lines.push(`  - spid ${p.spid} (${p.loginName})${e.victims.includes(p.id) ? " ⚠️ VICTIM" : ""}: \`${p.inputBuffer.slice(0, 150)}\``);
+    });
+    return lines.join("\n");
   }
 
   const ringBufferQuery = `
@@ -2850,6 +4380,878 @@ async function handleGetDeadlocks(args: GetDeadlocksArgs): Promise<string> {
   return lines.join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Per-call database switching
+// ---------------------------------------------------------------------------
+function databaseAllowed(name: string): boolean {
+  const allowed = currentProfile().allowedDatabases;
+  return !allowed || allowed.some((d) => d.toLowerCase() === name.toLowerCase());
+}
+
+function validateDatabaseName(name: unknown): string {
+  if (typeof name !== "string" || name.trim() === "" || name.length > 128 || /[\u0000-\u001f]/.test(name)) {
+    throw new Error("'database' must be a database name (1–128 characters).");
+  }
+  const db = name.trim().replace(/^\[|\]$/g, "");
+  // Real database names are ordinary identifiers; refusing anything else keeps
+  // garbage input from opening (and failing) a connection pool per variant.
+  if (!/^[\p{L}\p{M}\p{N}_ $#@.\-]+$/u.test(db)) {
+    throw new Error(`Invalid database name '${db}'.`);
+  }
+  if (!databaseAllowed(db)) {
+    const allowed = currentProfile().allowedDatabases ?? [];
+    throw new Error(`Database '${db}' is not allowed on connection '${currentProfile().name}'. Allowed: ${allowed.join(", ")}.`);
+  }
+  return db;
+}
+
+/** Run fn against another database of the current connection (allow-list enforced). */
+async function withDatabase<T>(database: string, fn: () => Promise<T>): Promise<T> {
+  const ctx = currentCtx();
+  const db = validateDatabaseName(database);
+  return callContext.run({ ...ctx, database: db }, fn);
+}
+
+// ---------------------------------------------------------------------------
+// mssql_explain — estimated or actual execution plan
+// ---------------------------------------------------------------------------
+interface ExplainArgs {
+  query: string;
+  parameters?: Record<string, unknown>;
+  mode?: "estimated" | "actual";
+  includeXml?: boolean;
+  response_format?: "json" | "markdown";
+}
+
+async function handleExplain(args: ExplainArgs): Promise<string> {
+  const mode = args.mode ?? "estimated";
+  if (mode !== "estimated" && mode !== "actual") throw new Error("mode must be 'estimated' or 'actual'.");
+  const response_format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const params = parseParameters(args.parameters);
+  // The same guard as mssql_query: an ACTUAL plan runs the statement, and even
+  // an estimated plan must not become a way to probe objects the policy hides.
+  const guard = await guardStatement(args.query, params);
+  if (mode === "actual" && !guard.isRead) {
+    const pending = await confirmWrite(args.query, params, args as { confirmationToken?: unknown });
+    if (pending !== null) return pending;
+  }
+  const started = Date.now();
+  const captured = await capturePlan(args.query, params, mode);
+  auditLog({ event: "explain", tool: "mssql_explain", mode, query: truncateForLog(args.query), durationMs: Date.now() - started });
+  if (captured.plans.length === 0) throw new Error("SQL Server returned no plan for this statement.");
+  const summaries: PlanSummary[] = captured.plans.map((xml) => describePlan(xml));
+  if (mode === "estimated") for (const sm of summaries) for (const st of sm.statements) st.text = stripDeclaredParams(st.text, params);
+
+  if (response_format === "json") {
+    return JSON.stringify(
+      {
+        mode,
+        rolledBack: mode === "actual",
+        plans: summaries,
+        ...(args.includeXml ? { xml: captured.plans } : {}),
+        ...(mode === "actual" ? { rowsAffected: captured.rowsAffected, resultSets: captured.resultSets.map((r) => ({ columns: r.columns, rowCount: r.rows.length, truncated: r.truncated })) } : {}),
+      },
+      null,
+      2
+    );
+  }
+
+  const lines: string[] = [`## ${mode === "actual" ? "Actual" : "Estimated"} execution plan`, ""];
+  if (mode === "actual") lines.push("_The statement was executed inside a transaction that was then rolled back._", "");
+  summaries.forEach((s, i) => {
+    if (summaries.length > 1) lines.push(`### Plan ${i + 1}`);
+    for (const st of s.statements) {
+      lines.push(
+        `**${st.type || "Statement"}** — estimated rows ${st.estimatedRows ?? "?"}, estimated cost ${st.subtreeCost ?? "?"}` +
+          (st.degreeOfParallelism && st.degreeOfParallelism > 1 ? `, DOP ${st.degreeOfParallelism}` : "") +
+          (st.memoryGrantKb ? `, memory grant ${Math.round(st.memoryGrantKb / 1024)} MB` : "")
+      );
+      lines.push("```sql", st.text.slice(0, 1500), "```");
+    }
+    if (s.operators.length > 0) {
+      lines.push("", "| Node | Operator | Object | Est. rows | " + (s.hasActuals ? "Actual rows | " : "") + "Subtree cost |");
+      lines.push("| --- | --- | --- | --- | " + (s.hasActuals ? "--- | " : "") + "--- |");
+      for (const op of s.operators) {
+        const misestimate =
+          s.hasActuals && op.estimateRows !== null && op.actualRows !== null && op.estimateRows > 0 &&
+          (op.actualRows / op.estimateRows > 10 || op.estimateRows / Math.max(op.actualRows, 1) > 10)
+            ? " ⚠️"
+            : "";
+        lines.push(
+          `| ${op.nodeId} | ${op.physicalOp}${op.logicalOp && op.logicalOp !== op.physicalOp ? ` (${op.logicalOp})` : ""} | ${markdownCell(op.object ?? "")} | ${op.estimateRows ?? ""} | ` +
+            (s.hasActuals ? `${op.actualRows ?? ""}${misestimate} | ` : "") +
+            `${op.subtreeCost ?? ""} |`
+        );
+      }
+    }
+    if (s.missingIndexes.length > 0) {
+      lines.push("", "**Missing index suggestions (optimizer):**");
+      for (const mi of s.missingIndexes) lines.push(`- impact ${mi.impact ?? "?"}%: \`${mi.createStatement}\``);
+    }
+    if (s.warnings.length > 0) lines.push("", `**Plan warnings:** ${s.warnings.join(", ")}`);
+    lines.push("");
+  });
+  if (mode === "actual" && captured.rowsAffected.some((n) => n > 0)) {
+    lines.push(`_Rows affected (rolled back): ${captured.rowsAffected.join(", ")}_`);
+  }
+  if (args.includeXml) {
+    for (const xml of captured.plans) lines.push("<details><summary>Showplan XML</summary>", "", "```xml", xml.length > 60000 ? `${xml.slice(0, 60000)}\n<!-- truncated -->` : xml, "```", "</details>");
+  }
+  lines.push("_⚠️ marks operators whose actual row count differs from the estimate by more than 10× — usually stale statistics or a parameter-sensitive plan._");
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// mssql_execute_procedure
+// ---------------------------------------------------------------------------
+interface ExecuteProcedureArgs {
+  procedure: string;
+  parameters?: Record<string, unknown>;
+  maxRows?: number;
+  confirmationToken?: string;
+  response_format?: "json" | "markdown";
+}
+
+async function handleExecuteProcedure(args: ExecuteProcedureArgs): Promise<string> {
+  const response_format = parseFormat(args.response_format, "json", ["json", "markdown"]);
+  const maxRows = coerceInt(args.maxRows, "maxRows", { min: 1, max: 1000, fallback: 100 });
+  return withObjectName(args.procedure, async (parts) => {
+    if (!parts) throw new Error("procedure is required.");
+    const quoted = quoteTableName(args.procedure);
+    const params = parseParameters(args.parameters);
+    const profile = currentProfile();
+
+    // Statement built from validated, bracket-quoted name and named parameters only.
+    const assignments = params.map((p) => `@${p.name} = @${p.name}${p.output ? " OUTPUT" : ""}`).join(", ");
+    const statement = `EXEC @__mcp_rc = ${quoted}${assignments ? ` ${assignments}` : ""}`;
+
+    // Write mode: an allow-list, when configured, still applies; read-only mode
+    // goes through the full read-only EXEC check (allow-list + definition scan).
+    if (!profile.readOnly && profile.allowedProcedures.size > 0 && !profile.allowedProcedures.has(normalizeProcName(quoted))) {
+      rejectStatement("procedure", `Stored procedure '${args.procedure}' is not on the allowed list for this connection.`, statement);
+    }
+    const guard = await guardStatement(`EXEC ${quoted}${assignments ? ` ${assignments}` : ""}`, params);
+    if (!guard.isRead) {
+      // The preview compiles the exact statement, including the return-value variable.
+      const previewParams: BoundParam[] = [...params, { name: "__mcp_rc", value: null, type: "int", output: true }];
+      const pending = await confirmWrite(statement, previewParams, args);
+      if (pending !== null) return pending;
+    }
+
+    const started = Date.now();
+    const req = (await getPool()).request();
+    bindParameters(req, params);
+    req.output("__mcp_rc", sql.Int);
+    const result = await req.query(statement);
+    const recordsets = (result.recordsets ?? []) as unknown as Array<Array<Record<string, unknown>>>;
+    const outputs = { ...(result.output ?? {}) } as Record<string, unknown>;
+    const returnValue = outputs.__mcp_rc ?? null;
+    delete outputs.__mcp_rc;
+    auditLog({
+      event: "query",
+      tool: "mssql_execute_procedure",
+      mode: profile.readOnly ? "read-only" : "write",
+      query: truncateForLog(statement),
+      resultSets: recordsets.length,
+      durationMs: Date.now() - started,
+    });
+
+    const sets = recordsets.map((rs) => ({ rowCount: rs.length, truncated: rs.length > maxRows, rows: rs.slice(0, maxRows) }));
+    if (response_format === "json") {
+      return JSON.stringify({ procedure: args.procedure, returnValue, outputParameters: outputs, rowsAffected: result.rowsAffected, resultSets: sets }, null, 2);
+    }
+    const lines = [`## EXEC ${quoted}`, "", `- Return value: **${returnValue ?? "null"}**`];
+    if (Object.keys(outputs).length > 0) lines.push(`- Output parameters: ${Object.entries(outputs).map(([k, v]) => `@${k} = ${markdownCell(v)}`).join(", ")}`);
+    sets.forEach((s, i) => {
+      lines.push("", `**Result set ${i + 1}** (${s.rowCount} row${s.rowCount === 1 ? "" : "s"}${s.truncated ? `, first ${maxRows} shown` : ""})`, toMarkdownTable(s.rows));
+    });
+    return lines.join("\n");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// mssql_export_query — stream a result set to a file under the export dir
+// ---------------------------------------------------------------------------
+interface ExportArgs {
+  query: string;
+  parameters?: Record<string, unknown>;
+  fileName: string;
+  format?: "csv" | "json" | "jsonl";
+  overwrite?: boolean;
+}
+
+function exportDir(): string | null {
+  const dir = settings().export?.dir;
+  return dir ? path.resolve(dir) : null;
+}
+
+async function handleExportQuery(args: ExportArgs): Promise<string> {
+  const dir = exportDir();
+  if (!dir) throw new Error("Export is disabled. Set MSSQL_EXPORT_DIR (or export.dir / --export-dir) to a directory to enable it.");
+  const format = args.format ?? "csv";
+  if (!["csv", "json", "jsonl"].includes(format)) throw new Error("format must be csv, json or jsonl.");
+  if (typeof args.fileName !== "string" || !/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,150}$/u.test(args.fileName) || args.fileName.includes("..")) {
+    throw new Error("fileName must be a plain file name (letters, digits, '.', '_', '-'; no directories).");
+  }
+  const fileName = args.fileName.toLowerCase().endsWith(`.${format}`) ? args.fileName : `${args.fileName}.${format}`;
+  const target = path.join(dir, fileName);
+  if (path.dirname(target) !== dir) throw new Error("fileName must not contain directories.");
+  const maxRows = settings().export?.maxRows ?? 1_000_000;
+  const params = parseParameters(args.parameters);
+  await guardStatement(args.query, params);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const out = fs.createWriteStream(target, { flags: args.overwrite ? "w" : "wx", encoding: "utf8", mode: 0o640 });
+  await new Promise<void>((resolve, reject) => {
+    out.once("open", () => resolve());
+    out.once("error", (err: NodeJS.ErrnoException) =>
+      reject(err.code === "EEXIST" ? new Error(`File '${fileName}' already exists in the export directory (pass overwrite: true).`) : err)
+    );
+  });
+
+  const started = Date.now();
+  const request = (await getPool()).request();
+  request.stream = true;
+  bindParameters(request, params);
+  let columns: string[] = [];
+  let recordset = -1;
+  let rows = 0;
+  let truncated = false;
+  let first = true;
+  let streamError: Error | null = null;
+  let pendingWrite: Promise<void> = Promise.resolve();
+  const write = (chunk: string) => {
+    if (!out.write(chunk)) {
+      request.pause();
+      pendingWrite = new Promise<void>((r) =>
+        out.once("drain", () => {
+          request.resume();
+          r();
+        })
+      );
+    }
+  };
+  request.on("recordset", (cols: Record<string, unknown>) => {
+    recordset += 1;
+    if (recordset === 0) {
+      columns = Object.keys(cols ?? {});
+      if (format === "csv") write(columns.map(csvCell).join(",") + "\r\n");
+      if (format === "json") write("[\n");
+    }
+  });
+  request.on("row", (row: Record<string, unknown>) => {
+    if (recordset !== 0 || truncated) return;
+    if (rows >= maxRows) {
+      truncated = true;
+      request.cancel();
+      return;
+    }
+    rows += 1;
+    if (format === "csv") write(columns.map((c) => csvCell(row[c])).join(",") + "\r\n");
+    else if (format === "jsonl") write(JSON.stringify(row) + "\n");
+    else {
+      write((first ? "" : ",\n") + JSON.stringify(row));
+      first = false;
+    }
+  });
+  request.on("error", (err: Error) => {
+    if (!streamError) streamError = err;
+  });
+  try {
+    await request.query(args.query);
+    await pendingWrite;
+    if (streamError && !truncated) throw streamError;
+    if (format === "json") write("\n]\n");
+  } catch (err) {
+    out.destroy();
+    fs.rmSync(target, { force: true });
+    throw err;
+  }
+  await new Promise<void>((r) => out.end(() => r()));
+  const bytes = fs.statSync(target).size;
+  auditLog({ event: "export", tool: "mssql_export_query", query: truncateForLog(args.query), file: target, rows, bytes, truncated, durationMs: Date.now() - started });
+  return JSON.stringify({ file: target, format, rows, bytes, truncated, ...(truncated ? { note: `Stopped at the export row limit (${maxRows}).` } : {}) }, null, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs — long queries that outlive a single tool call
+// ---------------------------------------------------------------------------
+interface Job {
+  id: string;
+  owner: string;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  connection: string;
+  database: string | null;
+  query: string;
+  startedAt: number;
+  finishedAt: number | null;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  truncated: boolean;
+  rowsAffected: number;
+  error: string | null;
+  cancel: (() => void) | null;
+}
+
+const JOBS = new Map<string, Job>();
+
+function jobOwner(): string {
+  const id = currentCtx().identity;
+  return `${id.transport}:${id.user ?? "local"}`;
+}
+
+function sweepJobs(): void {
+  const ttl = (settings().jobs?.ttlSeconds ?? 3600) * 1000;
+  const now = Date.now();
+  for (const [id, job] of JOBS) if (job.finishedAt && now - job.finishedAt > ttl) JOBS.delete(id);
+}
+
+function getOwnJob(id: unknown): Job {
+  if (typeof id !== "string") throw new Error("jobId is required.");
+  const job = JOBS.get(id);
+  if (!job || job.owner !== jobOwner()) throw new Error(`No job '${id}' (jobs expire ${settings().jobs?.ttlSeconds ?? 3600}s after finishing).`);
+  return job;
+}
+
+async function handleJobStart(args: { query: string; parameters?: Record<string, unknown> }): Promise<string> {
+  sweepJobs();
+  const maxConcurrent = settings().jobs?.maxConcurrent ?? 4;
+  const running = [...JOBS.values()].filter((j) => j.status === "running" && j.owner === jobOwner()).length;
+  if (running >= maxConcurrent) throw new Error(`Too many running jobs (${running}/${maxConcurrent}); wait for one to finish or cancel one.`);
+  const params = parseParameters(args.parameters);
+  const guard = await guardStatement(args.query, params);
+  if (!guard.isRead) throw new Error("Background jobs only run read-only statements. Use mssql_query for writes (with confirmation if configured).");
+
+  const ctx = currentCtx();
+  const maxRows = settings().jobs?.maxRows ?? 10000;
+  const job: Job = {
+    id: crypto.randomUUID(),
+    owner: jobOwner(),
+    status: "running",
+    connection: ctx.profile.name,
+    database: ctx.database,
+    query: args.query,
+    startedAt: Date.now(),
+    finishedAt: null,
+    columns: [],
+    rows: [],
+    rowCount: 0,
+    truncated: false,
+    rowsAffected: 0,
+    error: null,
+    cancel: null,
+  };
+  JOBS.set(job.id, job);
+
+  // Detached from the tool call's cancellation signal: the job keeps running
+  // after this call returns, and is cancelled only through mssql_job_cancel.
+  const jobCtx: CallContext = { ...ctx, signal: undefined, toolName: "mssql_job" };
+  void callContext.run(jobCtx, async () => {
+    try {
+      const request = (await getPool()).request();
+      request.stream = true;
+      bindParameters(request, params);
+      job.cancel = () => request.cancel();
+      let set = -1;
+      let streamError: Error | null = null;
+      request.on("recordset", (cols: Record<string, unknown>) => {
+        set += 1;
+        if (set === 0) job.columns = Object.keys(cols ?? {});
+      });
+      request.on("row", (row: Record<string, unknown>) => {
+        if (set !== 0) return;
+        job.rowCount += 1;
+        if (job.rows.length < maxRows) job.rows.push(row);
+        else job.truncated = true;
+      });
+      request.on("rowsaffected", (n: number) => (job.rowsAffected += n));
+      request.on("error", (err: Error) => {
+        if (!streamError) streamError = err;
+      });
+      await request.query(args.query);
+      if (job.status === "running") {
+        if (streamError) throw streamError;
+        job.status = "succeeded";
+      }
+    } catch (err) {
+      if (job.status === "running") {
+        job.status = "failed";
+        job.error = describeError(err);
+      }
+    } finally {
+      job.finishedAt = Date.now();
+      job.cancel = null;
+      auditLog({ event: "job", jobId: job.id, status: job.status, rows: job.rowCount, query: truncateForLog(job.query), durationMs: job.finishedAt - job.startedAt });
+    }
+  });
+  return JSON.stringify({ jobId: job.id, status: job.status, note: "Poll with mssql_job_status; cancel with mssql_job_cancel." }, null, 2);
+}
+
+function jobSummary(job: Job) {
+  return {
+    jobId: job.id,
+    status: job.status,
+    connection: job.connection,
+    database: job.database,
+    query: truncateForLog(job.query, 200),
+    startedAt: new Date(job.startedAt).toISOString(),
+    finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
+    elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+    rowCount: job.rowCount,
+    truncated: job.truncated,
+    rowsAffected: job.rowsAffected,
+    error: job.error,
+  };
+}
+
+async function handleJobStatus(args: { jobId: string; offset?: number; maxRows?: number; response_format?: string }): Promise<string> {
+  const job = getOwnJob(args.jobId);
+  const offset = coerceInt(args.offset, "offset", { min: 0, max: 10_000_000, fallback: 0 });
+  const limit = coerceInt(args.maxRows, "maxRows", { min: 1, max: 1000, fallback: 100 });
+  const format = parseFormat(args.response_format, "json");
+  const page = job.status === "running" ? [] : job.rows.slice(offset, offset + limit);
+  if (format === "csv") return toCsv(page, job.columns);
+  if (format === "markdown") {
+    const s = jobSummary(job);
+    return [
+      `**Job ${s.jobId}: ${s.status}** — ${s.rowCount} rows, ${s.elapsedMs} ms${s.error ? ` — error: ${s.error}` : ""}`,
+      "",
+      job.status === "running" ? "_Still running; rows are returned once it finishes._" : toMarkdownTable(page),
+    ].join("\n");
+  }
+  return JSON.stringify(
+    {
+      ...jobSummary(job),
+      columns: job.columns,
+      offset,
+      returnedRows: page.length,
+      hasMore: offset + page.length < job.rows.length,
+      rows: page,
+    },
+    null,
+    2
+  );
+}
+
+async function handleJobCancel(args: { jobId: string }): Promise<string> {
+  const job = getOwnJob(args.jobId);
+  if (job.status !== "running") return JSON.stringify({ jobId: job.id, status: job.status, note: "Job already finished." }, null, 2);
+  job.status = "cancelled";
+  job.cancel?.();
+  auditLog({ event: "job-cancel", jobId: job.id });
+  return JSON.stringify({ jobId: job.id, status: "cancelled" }, null, 2);
+}
+
+async function handleJobList(): Promise<string> {
+  sweepJobs();
+  const own = [...JOBS.values()].filter((j) => j.owner === jobOwner()).map(jobSummary);
+  return JSON.stringify({ jobs: own }, null, 2);
+}
+
+// ---------------------------------------------------------------------------
+// mssql_search_objects — find objects and columns by name
+// ---------------------------------------------------------------------------
+const OBJECT_TYPE_CODES: Record<string, string[]> = {
+  table: ["U"],
+  view: ["V"],
+  procedure: ["P", "PC"],
+  function: ["FN", "IF", "TF", "FS", "FT"],
+  trigger: ["TR"],
+  synonym: ["SN"],
+  sequence: ["SO"],
+};
+
+async function handleSearchObjects(args: { pattern: string; types?: string[]; schemaName?: string; includeColumns?: boolean; limit?: number; response_format?: string }): Promise<string> {
+  if (typeof args.pattern !== "string" || !args.pattern.trim()) throw new Error("pattern must not be empty.");
+  const format = parseFormat(args.response_format, "markdown");
+  const limit = coerceInt(args.limit, "limit", { min: 1, max: 1000, fallback: 100 });
+  const types = args.types && args.types.length > 0 ? args.types : Object.keys(OBJECT_TYPE_CODES);
+  for (const t of types) if (!OBJECT_TYPE_CODES[t]) throw new Error(`Unknown object type '${t}'. Use: ${Object.keys(OBJECT_TYPE_CODES).join(", ")}.`);
+  const codes = types.flatMap((t) => OBJECT_TYPE_CODES[t]);
+  // '*' and '?' are user-friendly wildcards; everything else is literal.
+  const like = args.pattern.replace(/[\\%_\[\]]/g, (c) => `\\${c}`).replace(/\*/g, "%").replace(/\?/g, "_");
+  const pattern = /[%_]/.test(like.replace(/\\[%_]/g, "")) ? like : `%${like}%`;
+
+  const request = (await getPool()).request().input("pattern", sql.NVarChar, pattern).input("limit", sql.Int, limit);
+  if (args.schemaName) request.input("schemaName", sql.NVarChar, args.schemaName);
+  const codeList = codes.map((c) => `'${c}'`).join(",");
+  const schemaFilter = args.schemaName ? "AND s.name = @schemaName" : "";
+  const result = await request.query(`
+    SELECT TOP (@limit) * FROM (
+      SELECT s.name AS schema_name, o.name AS object_name, NULL AS column_name, o.type_desc,
+             CONVERT(varchar(19), o.modify_date, 120) AS modify_date
+      FROM sys.objects o INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE o.type IN (${codeList}) AND o.is_ms_shipped = 0 AND o.name LIKE @pattern ESCAPE '\\' ${schemaFilter}
+      ${args.includeColumns === false ? "" : `
+      UNION ALL
+      SELECT s.name, o.name, c.name, 'COLUMN (' + o.type_desc + ')', CONVERT(varchar(19), o.modify_date, 120)
+      FROM sys.columns c
+      INNER JOIN sys.objects o ON o.object_id = c.object_id
+      INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND c.name LIKE @pattern ESCAPE '\\' ${schemaFilter}`}
+    ) x
+    ORDER BY CASE WHEN column_name IS NULL THEN 0 ELSE 1 END, schema_name, object_name, column_name
+  `);
+  const rows = result.recordset.filter(
+    (r: Record<string, any>) =>
+      tableVisibleUnderPolicy(r.schema_name, r.object_name) && (!r.column_name || columnVisibleUnderPolicy(r.schema_name, r.object_name, r.column_name))
+  );
+  if (format === "json") return JSON.stringify({ pattern: args.pattern, matches: rows }, null, 2);
+  if (format === "csv") return toCsv(rows);
+  if (rows.length === 0) return `_No objects or columns match '${args.pattern}'._`;
+  return [`**${rows.length} match(es) for '${args.pattern}':**`, "", toMarkdownTable(rows)].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// mssql_get_constraints — check, default, unique, primary and foreign keys
+// ---------------------------------------------------------------------------
+async function handleGetConstraints(args: { tableName?: string; types?: string[]; response_format?: string }): Promise<string> {
+  const format = parseFormat(args.response_format, "markdown");
+  const allTypes = ["primary_key", "unique", "foreign_key", "check", "default"];
+  const types = args.types && args.types.length > 0 ? args.types : allTypes;
+  for (const t of types) if (!allTypes.includes(t)) throw new Error(`Unknown constraint type '${t}'. Use: ${allTypes.join(", ")}.`);
+  return withObjectName(args.tableName, async (parts) => {
+    const request = (await getPool()).request();
+    let tableFilter = "";
+    if (parts) {
+      request.input("tableName", sql.NVarChar, parts.name);
+      tableFilter = " AND t.name = @tableName";
+      if (parts.schema) {
+        request.input("schemaName", sql.NVarChar, parts.schema);
+        tableFilter += " AND s.name = @schemaName";
+      }
+    }
+    const pieces: string[] = [];
+    if (types.includes("primary_key") || types.includes("unique")) {
+      const kinds = [types.includes("primary_key") ? "'PK'" : null, types.includes("unique") ? "'UQ'" : null].filter(Boolean).join(",");
+      pieces.push(`
+        SELECT s.name COLLATE DATABASE_DEFAULT AS schema_name, t.name COLLATE DATABASE_DEFAULT AS table_name, kc.name COLLATE DATABASE_DEFAULT AS constraint_name,
+          CASE kc.type WHEN 'PK' THEN 'PRIMARY KEY' ELSE 'UNIQUE' END COLLATE DATABASE_DEFAULT AS constraint_type,
+          STUFF((SELECT ', ' + c.name FROM sys.index_columns ic INNER JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                 WHERE ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id ORDER BY ic.key_ordinal FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') COLLATE DATABASE_DEFAULT AS columns,
+          CAST(NULL AS nvarchar(max)) COLLATE DATABASE_DEFAULT AS definition, CAST(NULL AS nvarchar(300)) COLLATE DATABASE_DEFAULT AS references_table,
+          CAST(0 AS bit) AS is_disabled, CAST(0 AS bit) AS is_not_trusted
+        FROM sys.key_constraints kc
+        INNER JOIN sys.tables t ON t.object_id = kc.parent_object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE kc.type IN (${kinds})${tableFilter}`);
+    }
+    if (types.includes("foreign_key")) {
+      pieces.push(`
+        SELECT s.name COLLATE DATABASE_DEFAULT, t.name COLLATE DATABASE_DEFAULT, fk.name COLLATE DATABASE_DEFAULT, 'FOREIGN KEY' COLLATE DATABASE_DEFAULT,
+          STUFF((SELECT ', ' + c.name FROM sys.foreign_key_columns fkc INNER JOIN sys.columns c ON c.object_id = fkc.parent_object_id AND c.column_id = fkc.parent_column_id
+                 WHERE fkc.constraint_object_id = fk.object_id ORDER BY fkc.constraint_column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') COLLATE DATABASE_DEFAULT,
+          ('ON DELETE ' + fk.delete_referential_action_desc + ' ON UPDATE ' + fk.update_referential_action_desc) COLLATE DATABASE_DEFAULT,
+          (OBJECT_SCHEMA_NAME(fk.referenced_object_id) + '.' + OBJECT_NAME(fk.referenced_object_id)) COLLATE DATABASE_DEFAULT,
+          fk.is_disabled, fk.is_not_trusted
+        FROM sys.foreign_keys fk
+        INNER JOIN sys.tables t ON t.object_id = fk.parent_object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE 1 = 1${tableFilter}`);
+    }
+    if (types.includes("check")) {
+      pieces.push(`
+        SELECT s.name COLLATE DATABASE_DEFAULT, t.name COLLATE DATABASE_DEFAULT, cc.name COLLATE DATABASE_DEFAULT, 'CHECK' COLLATE DATABASE_DEFAULT, COL_NAME(cc.parent_object_id, NULLIF(cc.parent_column_id, 0)) COLLATE DATABASE_DEFAULT,
+          cc.definition COLLATE DATABASE_DEFAULT, NULL, cc.is_disabled, cc.is_not_trusted
+        FROM sys.check_constraints cc
+        INNER JOIN sys.tables t ON t.object_id = cc.parent_object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE 1 = 1${tableFilter}`);
+    }
+    if (types.includes("default")) {
+      pieces.push(`
+        SELECT s.name COLLATE DATABASE_DEFAULT, t.name COLLATE DATABASE_DEFAULT, dc.name COLLATE DATABASE_DEFAULT, 'DEFAULT' COLLATE DATABASE_DEFAULT, COL_NAME(dc.parent_object_id, dc.parent_column_id) COLLATE DATABASE_DEFAULT,
+          dc.definition COLLATE DATABASE_DEFAULT, NULL, CAST(0 AS bit), CAST(0 AS bit)
+        FROM sys.default_constraints dc
+        INNER JOIN sys.tables t ON t.object_id = dc.parent_object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE 1 = 1${tableFilter}`);
+    }
+    const result = await request.query(`${pieces.join("\nUNION ALL\n")}\nORDER BY schema_name, table_name, constraint_type, constraint_name`);
+    const rows = result.recordset.filter((r: Record<string, any>) => tableVisibleUnderPolicy(r.schema_name, r.table_name));
+    if (format === "json") return JSON.stringify(rows, null, 2);
+    if (format === "csv") return toCsv(rows);
+    if (rows.length === 0) return "_No constraints found._";
+    const out = toMarkdownTable(rows);
+    const untrusted = rows.filter((r: Record<string, any>) => r.is_not_trusted || r.is_disabled).length;
+    return untrusted > 0
+      ? `${out}\n\n_${untrusted} constraint(s) are disabled or NOT TRUSTED — the optimizer cannot rely on them; re-enable WITH CHECK to fix._`
+      : out;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// mssql_profile_table — per-column statistics
+// ---------------------------------------------------------------------------
+const UNPROFILABLE_TYPES = new Set(["text", "ntext", "image", "xml", "geography", "geometry", "hierarchyid", "sql_variant", "timestamp", "rowversion"]);
+const NUMERIC_TYPES = new Set(["tinyint", "smallint", "int", "bigint", "decimal", "numeric", "float", "real", "money", "smallmoney"]);
+
+async function handleProfileTable(args: { tableName: string; columns?: string[]; sampleRows?: number; topValues?: number; response_format?: string }): Promise<string> {
+  const format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const topValues = coerceInt(args.topValues, "topValues", { min: 0, max: 10, fallback: 3 });
+  const sampleRows = args.sampleRows === undefined ? null : coerceInt(args.sampleRows, "sampleRows", { min: 100, max: 100_000_000, fallback: 100000 });
+  return withObjectName(args.tableName, async (parts) => {
+    if (!parts) throw new Error("tableName is required.");
+    const quoted = quoteTableName(args.tableName);
+    const pool = await getPool();
+    const colResult = await pool
+      .request()
+      .input("obj", sql.NVarChar, quoted)
+      .query(`
+        SELECT c.name, TYPE_NAME(c.user_type_id) AS data_type, c.max_length, OBJECT_SCHEMA_NAME(c.object_id) AS schema_name
+        FROM sys.columns c WHERE c.object_id = OBJECT_ID(@obj) ORDER BY c.column_id`);
+    if (colResult.recordset.length === 0) throw new Error(`Table ${quoted} not found (or not visible to this login).`);
+    let cols = colResult.recordset as Array<{ name: string; data_type: string; max_length: number; schema_name: string }>;
+    if (args.columns && args.columns.length > 0) {
+      const wanted = new Set(args.columns.map((c) => c.toLowerCase()));
+      cols = cols.filter((c) => wanted.has(c.name.toLowerCase()));
+      if (cols.length === 0) throw new Error("None of the requested columns exist on this table.");
+    }
+    cols = cols.filter((c) => columnVisibleUnderPolicy(c.schema_name, parts.name, c.name)).slice(0, 60);
+    if (cols.length === 0) throw new Error("No columns of this table are visible under the access policy.");
+
+    const q = (n: string) => `[${n.replace(/\]/g, "]]")}]`;
+    const source = sampleRows ? `(SELECT TOP (${sampleRows}) * FROM ${quoted}) AS src` : `${quoted} AS src`;
+    const selects: string[] = ["COUNT_BIG(*) AS [__rows]"];
+    cols.forEach((c, i) => {
+      const col = `src.${q(c.name)}`;
+      selects.push(`COUNT_BIG(${UNPROFILABLE_TYPES.has(c.data_type) ? `CASE WHEN ${col} IS NULL THEN NULL ELSE 1 END` : col}) AS [c${i}_nonnull]`);
+      if (!UNPROFILABLE_TYPES.has(c.data_type) && !(c.max_length === -1 && !NUMERIC_TYPES.has(c.data_type))) {
+        selects.push(`COUNT_BIG(DISTINCT ${col}) AS [c${i}_distinct]`);
+        if (c.data_type !== "bit" && c.data_type !== "uniqueidentifier") {
+          selects.push(`CONVERT(nvarchar(200), MIN(${col}), 121) AS [c${i}_min]`, `CONVERT(nvarchar(200), MAX(${col}), 121) AS [c${i}_max]`);
+        }
+      }
+      if (NUMERIC_TYPES.has(c.data_type)) {
+        selects.push(`AVG(CAST(${col} AS float)) AS [c${i}_avg]`, `STDEV(CAST(${col} AS float)) AS [c${i}_stdev]`);
+      } else if (/char|binary/.test(c.data_type)) {
+        selects.push(`AVG(CAST(DATALENGTH(${col}) AS float)) AS [c${i}_avglen]`, `MAX(DATALENGTH(${col})) AS [c${i}_maxlen]`);
+      }
+    });
+    const statsSql = `SELECT ${selects.join(",\n  ")} FROM ${source}`;
+    await guardStatement(statsSql, []);
+    const started = Date.now();
+    const stats = (await pool.request().query(statsSql)).recordset[0] as Record<string, any>;
+    const total = Number(stats.__rows ?? 0);
+
+    const profile = await Promise.all(
+      cols.map(async (c, i) => {
+        const nonNull = Number(stats[`c${i}_nonnull`] ?? 0);
+        const entry: Record<string, unknown> = {
+          column: c.name,
+          type: c.data_type,
+          nulls: total - nonNull,
+          null_pct: total > 0 ? Math.round(((total - nonNull) / total) * 1000) / 10 : 0,
+          distinct: stats[`c${i}_distinct`] ?? null,
+          min: stats[`c${i}_min`] ?? null,
+          max: stats[`c${i}_max`] ?? null,
+        };
+        if (stats[`c${i}_avg`] !== undefined) {
+          entry.avg = stats[`c${i}_avg`] === null ? null : Math.round(stats[`c${i}_avg`] * 1000) / 1000;
+          entry.stdev = stats[`c${i}_stdev`] === null ? null : Math.round(stats[`c${i}_stdev`] * 1000) / 1000;
+        }
+        if (stats[`c${i}_avglen`] !== undefined) {
+          entry.avg_bytes = stats[`c${i}_avglen`] === null ? null : Math.round(stats[`c${i}_avglen`] * 10) / 10;
+          entry.max_bytes = stats[`c${i}_maxlen`];
+        }
+        if (topValues > 0 && i < 20 && entry.distinct !== null && !UNPROFILABLE_TYPES.has(c.data_type) && c.max_length !== -1) {
+          const topSql = `SELECT TOP (${topValues}) CONVERT(nvarchar(200), src.${q(c.name)}, 121) AS value, COUNT_BIG(*) AS cnt FROM ${source} GROUP BY src.${q(c.name)} ORDER BY cnt DESC`;
+          const top = await pool.request().query(topSql);
+          entry.top_values = top.recordset.map((r: Record<string, any>) => `${r.value ?? "NULL"} (${r.cnt})`).join(", ");
+        }
+        return entry;
+      })
+    );
+    auditLog({ event: "query", tool: "mssql_profile_table", mode: isReadOnly() ? "read-only" : "write", query: truncateForLog(statsSql), durationMs: Date.now() - started });
+
+    if (format === "json") return JSON.stringify({ table: args.tableName, rows: total, sampled: sampleRows !== null, columns: profile }, null, 2);
+    return [
+      `## Profile of ${quoted}${sampleRows ? ` (first ${sampleRows} rows)` : ""} — ${total} rows`,
+      "",
+      toMarkdownTable(profile),
+      "",
+      "_distinct is exact (COUNT DISTINCT); on very large tables pass sampleRows to bound the cost._",
+    ].join("\n");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// mssql_query_store — Query Store analysis (read-only)
+// ---------------------------------------------------------------------------
+const QS_METRICS: Map<string, { expr: string; label: string }> = new Map([
+  ["duration", { expr: "SUM(rs.avg_duration * rs.count_executions)", label: "total duration (µs)" }],
+  ["cpu", { expr: "SUM(rs.avg_cpu_time * rs.count_executions)", label: "total CPU (µs)" }],
+  ["reads", { expr: "SUM(rs.avg_logical_io_reads * rs.count_executions)", label: "total logical reads" }],
+  ["writes", { expr: "SUM(rs.avg_logical_io_writes * rs.count_executions)", label: "total logical writes" }],
+  ["memory", { expr: "SUM(rs.avg_query_max_used_memory * rs.count_executions)", label: "total memory (8 KB pages)" }],
+  ["executions", { expr: "SUM(rs.count_executions)", label: "executions" }],
+]);
+
+async function handleQueryStore(args: { mode?: string; metric?: string; hours?: number; top?: number; queryId?: number; response_format?: string }): Promise<string> {
+  const mode = args.mode ?? "top";
+  const format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const hours = coerceInt(args.hours, "hours", { min: 1, max: 24 * 90, fallback: 24 });
+  const top = coerceInt(args.top, "top", { min: 1, max: 100, fallback: 10 });
+  const pool = await getPool();
+
+  const status = (
+    await pool.request().query(`
+      SELECT actual_state_desc, desired_state_desc, readonly_reason, current_storage_size_mb, max_storage_size_mb,
+             query_capture_mode_desc, stale_query_threshold_days
+      FROM sys.database_query_store_options`)
+  ).recordset[0];
+  if (!status || status.actual_state_desc === "OFF") {
+    const msg = "Query Store is OFF for this database. Enable it with: ALTER DATABASE CURRENT SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE);";
+    return format === "json" ? JSON.stringify({ enabled: false, status, message: msg }, null, 2) : `⚠️ ${msg}`;
+  }
+  if (mode === "status") return format === "json" ? JSON.stringify(status, null, 2) : toMarkdownTable([status]);
+
+  let rows: Array<Record<string, any>>;
+  let title: string;
+  if (mode === "top") {
+    const metric = QS_METRICS.get(args.metric ?? "duration");
+    if (!metric) throw new Error(`metric must be one of: ${[...QS_METRICS.keys()].join(", ")}.`);
+    title = `Top ${top} queries by ${metric.label}, last ${hours} h (Query Store)`;
+    rows = (
+      await pool.request().input("hours", sql.Int, hours).input("top", sql.Int, top).query(`
+        SELECT TOP (@top)
+          q.query_id,
+          OBJECT_SCHEMA_NAME(q.object_id) + '.' + OBJECT_NAME(q.object_id) AS in_object,
+          COUNT(DISTINCT p.plan_id) AS plans,
+          SUM(rs.count_executions) AS executions,
+          CAST(${metric.expr} AS bigint) AS metric_total,
+          CAST(SUM(rs.avg_duration * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0 AS decimal(18, 2)) AS avg_duration_ms,
+          CAST(SUM(rs.avg_cpu_time * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0 AS decimal(18, 2)) AS avg_cpu_ms,
+          CAST(SUM(rs.avg_logical_io_reads * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) AS decimal(18, 0)) AS avg_reads,
+          CONVERT(varchar(19), MAX(rs.last_execution_time), 120) AS last_execution,
+          LEFT(qt.query_sql_text, 300) AS query_text
+        FROM sys.query_store_runtime_stats rs
+        INNER JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+        INNER JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
+        INNER JOIN sys.query_store_query q ON q.query_id = p.query_id
+        INNER JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+        WHERE i.end_time >= DATEADD(hour, -@hours, SYSUTCDATETIME())
+        GROUP BY q.query_id, q.object_id, qt.query_sql_text
+        ORDER BY metric_total DESC`)
+    ).recordset;
+  } else if (mode === "regressed") {
+    title = `Queries whose average duration regressed: last ${hours} h vs the ${hours} h before (Query Store)`;
+    rows = (
+      await pool.request().input("hours", sql.Int, hours).input("top", sql.Int, top).query(`
+        WITH w AS (
+          SELECT p.query_id,
+            SUM(CASE WHEN i.start_time >= DATEADD(hour, -@hours, SYSUTCDATETIME()) THEN rs.avg_duration * rs.count_executions END) /
+              NULLIF(SUM(CASE WHEN i.start_time >= DATEADD(hour, -@hours, SYSUTCDATETIME()) THEN rs.count_executions END), 0) AS recent_avg_us,
+            SUM(CASE WHEN i.start_time < DATEADD(hour, -@hours, SYSUTCDATETIME()) THEN rs.avg_duration * rs.count_executions END) /
+              NULLIF(SUM(CASE WHEN i.start_time < DATEADD(hour, -@hours, SYSUTCDATETIME()) THEN rs.count_executions END), 0) AS previous_avg_us,
+            SUM(CASE WHEN i.start_time >= DATEADD(hour, -@hours, SYSUTCDATETIME()) THEN rs.count_executions END) AS recent_execs,
+            COUNT(DISTINCT p.plan_id) AS plans
+          FROM sys.query_store_runtime_stats rs
+          INNER JOIN sys.query_store_runtime_stats_interval i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+          INNER JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id
+          WHERE i.start_time >= DATEADD(hour, -2 * @hours, SYSUTCDATETIME())
+          GROUP BY p.query_id
+        )
+        SELECT TOP (@top) w.query_id,
+          CAST(w.previous_avg_us / 1000.0 AS decimal(18, 2)) AS previous_avg_ms,
+          CAST(w.recent_avg_us / 1000.0 AS decimal(18, 2)) AS recent_avg_ms,
+          CAST(w.recent_avg_us / NULLIF(w.previous_avg_us, 0) AS decimal(10, 2)) AS slowdown_x,
+          w.recent_execs, w.plans,
+          LEFT(qt.query_sql_text, 300) AS query_text
+        FROM w
+        INNER JOIN sys.query_store_query q ON q.query_id = w.query_id
+        INNER JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+        WHERE w.previous_avg_us > 0 AND w.recent_avg_us > w.previous_avg_us * 1.5
+        ORDER BY (w.recent_avg_us - w.previous_avg_us) * w.recent_execs DESC`)
+    ).recordset;
+  } else if (mode === "plan_history") {
+    const queryId = coerceInt(args.queryId, "queryId", { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+    if (!queryId) throw new Error("plan_history needs queryId (from mode 'top' or 'regressed').");
+    title = `Plans for query ${queryId} (Query Store)`;
+    rows = (
+      await pool.request().input("queryId", sql.BigInt, queryId).query(`
+        SELECT p.plan_id, p.is_forced_plan, p.force_failure_count, p.last_force_failure_reason_desc,
+          CONVERT(varchar(19), p.last_execution_time, 120) AS last_execution,
+          SUM(rs.count_executions) AS executions,
+          CAST(SUM(rs.avg_duration * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0 AS decimal(18, 2)) AS avg_duration_ms,
+          CAST(SUM(rs.avg_cpu_time * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) / 1000.0 AS decimal(18, 2)) AS avg_cpu_ms,
+          CAST(SUM(rs.avg_logical_io_reads * rs.count_executions) / NULLIF(SUM(rs.count_executions), 0) AS decimal(18, 0)) AS avg_reads
+        FROM sys.query_store_plan p
+        LEFT JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id
+        WHERE p.query_id = @queryId
+        GROUP BY p.plan_id, p.is_forced_plan, p.force_failure_count, p.last_force_failure_reason_desc, p.last_execution_time
+        ORDER BY avg_duration_ms`)
+    ).recordset;
+  } else if (mode === "forced_plans") {
+    title = "Forced plans (Query Store)";
+    rows = (
+      await pool.request().query(`
+        SELECT p.query_id, p.plan_id, p.force_failure_count, p.last_force_failure_reason_desc,
+          CONVERT(varchar(19), p.last_execution_time, 120) AS last_execution, LEFT(qt.query_sql_text, 300) AS query_text
+        FROM sys.query_store_plan p
+        INNER JOIN sys.query_store_query q ON q.query_id = p.query_id
+        INNER JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id
+        WHERE p.is_forced_plan = 1`)
+    ).recordset;
+  } else {
+    throw new Error("mode must be one of: status, top, regressed, plan_history, forced_plans.");
+  }
+  if (format === "json") return JSON.stringify({ mode, hours, status, rows }, null, 2);
+  return [`## ${title}`, "", toMarkdownTable(rows, "_No data for this window._"), "", `_Query Store: ${status.actual_state_desc}, ${status.current_storage_size_mb}/${status.max_storage_size_mb} MB used._`].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Custom tools defined in the config file
+// ---------------------------------------------------------------------------
+function customParamType(t: string): ParamTypeName {
+  return (t === "boolean" ? "bit" : t) as ParamTypeName;
+}
+
+function validateCustomTools(): string[] {
+  const errors: string[] = [];
+  for (const t of settings().customTools ?? []) {
+    try {
+      const identity: Identity = { ...STDIO_IDENTITY };
+      const profile = resolveProfile(t.connection ?? settings().defaultConnection ?? "default", identity);
+      if (findDangerousStatement(t.sql)) errors.push(`Custom tool '${t.name}': its SQL contains an always-blocked statement.`);
+      if (profile.readOnly) {
+        const c = classifyQuery(t.sql);
+        if (c.kind === "rejected") errors.push(`Custom tool '${t.name}': connection '${profile.name}' is read-only and the SQL is not (${c.reason}).`);
+      }
+      for (const p of t.parameters ?? []) {
+        if (!PARAM_TYPES.includes(customParamType(p.type))) errors.push(`Custom tool '${t.name}': parameter '${p.name}' has unsupported type '${p.type}'.`);
+      }
+    } catch (err) {
+      errors.push(`Custom tool '${t.name}': ${(err as Error).message}`);
+    }
+  }
+  return errors;
+}
+
+async function handleCustomTool(def: CustomToolSettings, args: Record<string, unknown>): Promise<string> {
+  const params: BoundParam[] = [];
+  for (const p of def.parameters ?? []) {
+    let v = args[p.name];
+    if (v === undefined || v === null) {
+      if (p.required) throw new Error(`Missing required parameter '${p.name}'.`);
+      v = p.default ?? null;
+    }
+    const type = customParamType(p.type);
+    params.push({ name: p.name, value: coerceParamValue(v, type), type, output: false });
+  }
+  const run = () =>
+    handleMssqlQuery({
+      query: def.sql,
+      maxRows: (args.maxRows as number | undefined) ?? def.maxRows ?? 100,
+      offset: args.offset as number | undefined,
+      response_format: (args.response_format as QueryArgs["response_format"]) ?? "json",
+      parameters: Object.fromEntries(params.map((p) => [p.name, { value: p.value, type: p.type }])),
+      confirmationToken: args.confirmationToken as string | undefined,
+    });
+  return def.database ? withDatabase(def.database, run) : run();
+}
+
 // Read the real version out of package.json so the version advertised over MCP
 // can't drift from the published one (it sat at 2.0.0 through the 2.0.1
 // release). Falls back rather than failing startup if the file isn't reachable.
@@ -2868,170 +5270,551 @@ function packageVersion(): string {
   return "0.0.0-unknown";
 }
 
-// Main server setup
-async function main() {
+// ---------------------------------------------------------------------------
+// Connections overview
+// ---------------------------------------------------------------------------
+function visibleConnections(identity: Identity): string[] {
+  const role = identity.role ? settings().roles?.[identity.role] : undefined;
+  const all = connectionNames();
+  const allowed = role?.connections ? all.filter((c) => role.connections!.includes(c)) : all;
+  const def = settings().defaultConnection;
+  // Default connection first.
+  return def && allowed.includes(def) ? [def, ...allowed.filter((c) => c !== def)] : allowed;
+}
+
+function describeProfile(p: Profile) {
+  const c = p.conn;
+  const { host, instance } = splitServerAndInstance(c.server);
+  return {
+    name: p.name,
+    description: c.description ?? null,
+    mode: p.readOnly ? "read-only" : "write",
+    server: host ?? (c.connectionString ? "(from connection string)" : "localhost"),
+    instance: c.instance ?? instance ?? null,
+    defaultDatabase: c.database ?? null,
+    allowedDatabases: p.allowedDatabases,
+    auth: c.auth?.type ?? (c.user ? "sql" : c.connectionString ? "connection string" : "none"),
+    applicationIntent: c.applicationIntent ?? "ReadWrite",
+    viaSsh: Boolean(c.ssh),
+    accessPolicy: p.policy
+      ? { allowLists: p.policy.allowLists.length, denyObjects: p.policy.deny.length, denyColumns: p.policy.denyColumns.length }
+      : null,
+    sessionContextKeys: p.sessionContext ? Object.keys(p.sessionContext) : [],
+    writeConfirmation: p.readOnly ? null : p.writeConfirmation,
+    allowedProcedures: p.allowedProcedures.size,
+  };
+}
+
+async function handleListConnections(args: { response_format?: string }): Promise<string> {
+  const format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const identity = currentCtx().identity;
+  const rows = visibleConnections(identity).map((name) => describeProfile(resolveProfile(name, identity)));
+  if (format === "json") return JSON.stringify({ defaultConnection: settings().defaultConnection, role: identity.role, connections: rows }, null, 2);
+  return [
+    `**Connections${identity.role ? ` for role '${identity.role}'` : ""}** (default: ${settings().defaultConnection})`,
+    "",
+    toMarkdownTable(
+      rows.map((r) => ({
+        name: r.name,
+        mode: r.mode,
+        server: r.instance ? `${r.server}\\${r.instance}` : r.server,
+        database: r.defaultDatabase ?? "(login default)",
+        allowed_dbs: r.allowedDatabases ? r.allowedDatabases.join(", ") : "any",
+        auth: r.auth,
+        policy: r.accessPolicy ? "yes" : "no",
+        confirm_writes: r.writeConfirmation ?? "-",
+        description: r.description ?? "",
+      }))
+    ),
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Tool availability (enable/disable per server and per role)
+// ---------------------------------------------------------------------------
+function globToRegExp(pattern: string): RegExp {
+  return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i");
+}
+
+function passesFilter(name: string, filter: { enabled?: string[]; disabled?: string[] } | undefined): boolean {
+  if (!filter) return true;
+  if (filter.enabled && filter.enabled.length > 0 && !filter.enabled.some((p) => globToRegExp(p).test(name))) return false;
+  if (filter.disabled && filter.disabled.some((p) => globToRegExp(p).test(name))) return false;
+  return true;
+}
+
+function toolAllowed(name: string, identity: Identity): boolean {
+  const s = settings();
+  if (!passesFilter(name, s.tools)) return false;
+  const role = identity.role ? s.roles?.[identity.role] : undefined;
+  if (role && !passesFilter(name, role.tools)) return false;
+  if (name === "mssql_export_query" && !exportDir()) return false;
+  return true;
+}
+
+function viewFor(identity: Identity): ToolView {
+  const conns = visibleConnections(identity);
+  const profiles = conns.map((c) => resolveProfile(c, identity));
+  const def = profiles[0];
+  return {
+    readOnly: def ? def.readOnly : true,
+    anyWritable: profiles.some((p) => !p.readOnly),
+    connections: conns,
+    allowedDatabases: def?.allowedDatabases ?? null,
+    exportEnabled: Boolean(exportDir()),
+  };
+}
+
+function listToolsFor(identity: Identity): Tool[] {
+  return buildToolDefinitions(viewFor(identity)).filter((t) => toolAllowed(t.name, identity));
+}
+
+const UNSCOPED_TOOLS = new Set(["mssql_list_connections", "mssql_job_status", "mssql_job_cancel", "mssql_job_list"]);
+
+async function dispatchToolCall(
+  name: string,
+  rawArgs: Record<string, unknown> | undefined,
+  identity: Identity,
+  extra: { signal?: AbortSignal },
+  server: Server | undefined
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  const startedAt = Date.now();
+  const args = { ...(rawArgs ?? {}) };
+  const custom = (settings().customTools ?? []).find((t) => t.name === name);
+  const handler: ToolHandler | undefined = Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : undefined;
+  let connectionName = settings().defaultConnection ?? "default";
+  const span = startToolSpan(name, { "mcp.transport": identity.transport, "enduser.id": identity.user ?? undefined, "mcp.role": identity.role ?? undefined });
+  try {
+    if ((!handler && !custom) || !toolAllowed(name, identity)) {
+      throw new Error(handler || custom ? `Tool '${name}' is disabled on this server.` : `Unknown tool: ${name}`);
+    }
+    if (custom?.connection) connectionName = custom.connection;
+    if (args.connection !== undefined && !custom) {
+      if (typeof args.connection !== "string") throw new Error("'connection' must be a string.");
+      connectionName = args.connection;
+    }
+    const profile = resolveProfile(connectionName, identity);
+    const baseCtx: CallContext = { profile, database: null, identity, signal: extra.signal, server, toolName: name };
+    const text = await callContext.run(baseCtx, async () => {
+      const run = () => (custom ? handleCustomTool(custom, args) : handler!(args));
+      if (!UNSCOPED_TOOLS.has(name) && args.database !== undefined && args.database !== null && args.database !== "") {
+        return withDatabase(String(args.database), run);
+      }
+      return run();
+    });
+    span.end("ok");
+    recordToolCall(name, "ok", Date.now() - startedAt, connectionName);
+    auditLog({ event: "call", tool: name, outcome: "ok", durationMs: Date.now() - startedAt, connection: connectionName });
+    return { content: [{ type: "text", text }] };
+  } catch (error) {
+    span.end("error", error);
+    recordToolCall(name, "error", Date.now() - startedAt, connectionName);
+    // Full detail (stack, driver metadata) goes to the operator's log only;
+    // the caller gets the sanitized form. See describeError(). The statement
+    // text of a failed/rejected query is logged too (truncated), so the audit
+    // trail shows what was attempted, not only that something failed.
+    auditLog({
+      event: "call",
+      tool: name,
+      outcome: "error",
+      durationMs: Date.now() - startedAt,
+      connection: connectionName,
+      ...(typeof args.query === "string" ? { query: truncateForLog(args.query) } : {}),
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    });
+    if (!(SETTINGS?.audit?.enabled ?? AUDIT_LOG)) console.error(`[mssql-mcp] ${name} failed:`, error);
+    return { content: [{ type: "text", text: `Error: ${describeError(error)}` }], isError: true };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MCP resources: browsable schema
+//   mssql://{connection}/databases
+//   mssql://{connection}/{database}/tables
+//   mssql://{connection}/{database}/table/{schema}/{table}   (template)
+// ---------------------------------------------------------------------------
+function resourceUri(...parts: string[]): string {
+  return `mssql://${parts.map((p) => encodeURIComponent(p)).join("/")}`;
+}
+
+async function listResourcesFor(identity: Identity) {
+  const resources: Array<{ uri: string; name: string; description: string; mimeType: string }> = [];
+  for (const conn of visibleConnections(identity)) {
+    const profile = resolveProfile(conn, identity);
+    resources.push({
+      uri: resourceUri(conn, "databases"),
+      name: `${conn}: databases`,
+      description: `Databases visible on connection '${conn}'.`,
+      mimeType: "application/json",
+    });
+    const db = profile.conn.database;
+    if (db) {
+      resources.push({
+        uri: resourceUri(conn, db, "tables"),
+        name: `${conn}/${db}: tables`,
+        description: `Tables in ${db} with row counts.`,
+        mimeType: "application/json",
+      });
+    }
+  }
+  return resources;
+}
+
+async function readResourceFor(uri: string, identity: Identity): Promise<string> {
+  const m = /^mssql:\/\/([^/]+)\/(.+)$/.exec(uri);
+  if (!m) throw new Error(`Unknown resource URI '${uri}'.`);
+  const conn = decodeURIComponent(m[1]);
+  const rest = m[2].split("/").map((p) => decodeURIComponent(p));
+  const profile = resolveProfile(conn, identity);
+  const ctx: CallContext = { profile, database: null, identity, toolName: "resource" };
+  return callContext.run(ctx, async () => {
+    if (rest.length === 1 && rest[0] === "databases") return handleListDatabases({ response_format: "json" });
+    if (rest.length === 2 && rest[1] === "tables") return withDatabase(rest[0], () => handleListTables({ response_format: "json" }));
+    if (rest.length === 4 && rest[1] === "table") {
+      return withDatabase(rest[0], async () => {
+        const name = `${rest[2]}.${rest[3]}`;
+        if (!tableVisibleUnderPolicy(rest[2], rest[3])) {
+          throw new Error(`Access policy: ${name} is not available on connection '${profile.name}'.`);
+        }
+        const [schema, constraints] = await Promise.all([
+          handleMssqlGetSchema({ tableName: name, response_format: "json" }),
+          handleGetConstraints({ tableName: name, response_format: "json" }),
+        ]);
+        return JSON.stringify({ table: name, schema: JSON.parse(schema), constraints: JSON.parse(constraints) }, null, 2);
+      });
+    }
+    throw new Error(`Unknown resource URI '${uri}'.`);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// MCP prompts: reusable investigation playbooks
+// ---------------------------------------------------------------------------
+const PROMPTS: Array<{ name: string; description: string; arguments: Array<{ name: string; description: string; required: boolean }>; build: (a: Record<string, string>) => string }> = [
+  {
+    name: "answer_data_question",
+    description: "Answer a business question with a safe, parameterized SQL query.",
+    arguments: [{ name: "question", description: "The question to answer from the data.", required: true }],
+    build: (a) =>
+      `Answer this question from the SQL Server data: "${a.question}"\n\n` +
+      "1. Find the relevant tables with mssql_search_objects and mssql_list_tables; read their columns with mssql_get_schema and keys with mssql_get_relationships.\n" +
+      "2. Look at a few rows with mssql_sample_data to confirm the meaning of columns and codes.\n" +
+      "3. Write ONE read-only query. Put literal values in 'parameters' rather than in the SQL text. Aggregate in SQL instead of fetching raw rows.\n" +
+      "4. For anything that may scan a large table, check mssql_explain first.\n" +
+      "5. Run it with mssql_query and answer in plain language, stating any assumptions about the data.",
+  },
+  {
+    name: "optimize_query",
+    description: "Diagnose and speed up a slow query using its execution plan.",
+    arguments: [{ name: "query", description: "The slow SQL statement.", required: true }],
+    build: (a) =>
+      `Make this query faster:\n\n\`\`\`sql\n${a.query}\n\`\`\`\n\n` +
+      "1. Get the estimated plan with mssql_explain (mode 'estimated'). If it is a read and safe to run, also get mode 'actual' to compare estimated vs actual rows.\n" +
+      "2. Identify the costliest operators, scans on large tables, key lookups, spills, implicit conversions and misestimates (⚠️).\n" +
+      "3. Check existing indexes with mssql_analyze_indexes and table sizes with mssql_list_tables.\n" +
+      "4. Propose concrete changes (rewrite, index with exact CREATE INDEX statement, statistics update) and explain the expected effect. Do not execute DDL.",
+  },
+  {
+    name: "diagnose_slow_server",
+    description: "Find out why the SQL Server is slow right now.",
+    arguments: [],
+    build: () =>
+      "Investigate current SQL Server performance:\n" +
+      "1. mssql_performance_health for waits, memory and recommendations.\n" +
+      "2. mssql_find_blocking for live blocking chains.\n" +
+      "3. mssql_top_queries (metric cpu, then reads) and mssql_query_store mode 'regressed' for queries that got slower.\n" +
+      "4. mssql_monitor_usage for sessions and buffer usage.\n" +
+      "Summarize the most likely root cause first, with evidence, then secondary issues and concrete next steps.",
+  },
+  {
+    name: "investigate_blocking",
+    description: "Explain current blocking and recent deadlocks.",
+    arguments: [],
+    build: () =>
+      "1. Run mssql_find_blocking. For each chain name the lead blocker, what it is running or holding (open transaction?), and how long victims have waited.\n" +
+      "2. Run mssql_get_deadlocks for recent deadlocks and explain each: the resources, the access order of both sides, and the victim.\n" +
+      "3. Recommend fixes (shorter transactions, consistent access order, indexes to reduce lock footprint, RCSI) — do not kill sessions.",
+  },
+  {
+    name: "table_deep_dive",
+    description: "Document a table: structure, constraints, relationships, data profile.",
+    arguments: [{ name: "table", description: "Table name, e.g. sales.Orders.", required: true }],
+    build: (a) =>
+      `Document the table ${a.table}:\n` +
+      "1. mssql_get_schema and mssql_get_constraints for its structure and rules.\n" +
+      "2. mssql_get_relationships for how it connects to other tables.\n" +
+      "3. mssql_profile_table (use sampleRows if it is large) for nulls, cardinality and value ranges.\n" +
+      "4. mssql_sample_data for a few representative rows.\n" +
+      "5. mssql_analyze_indexes with tableName for index usage.\n" +
+      "Write a concise data-dictionary entry: purpose, grain (one row per…), keys, important columns, data-quality observations.",
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Server instructions (sent to the client at initialization)
+// ---------------------------------------------------------------------------
+function serverInstructions(identity: Identity): string {
+  const conns = visibleConnections(identity).map((c) => resolveProfile(c, identity));
+  const lines = [
+    "This server exposes Microsoft SQL Server through guarded tools.",
+    `Connections: ${conns.map((p) => `${p.name} (${p.readOnly ? "read-only" : "WRITE"}${p.conn.database ? `, db ${p.conn.database}` : ""})`).join("; ")}. Default: ${conns[0]?.name ?? "none"}.`,
+    "Guidelines:",
+    "- Explore before querying: mssql_search_objects / mssql_list_tables → mssql_get_schema → mssql_sample_data.",
+    "- Pass literal values through the 'parameters' argument instead of embedding them in SQL.",
+    "- Results are paged (maxRows/offset); aggregate in SQL rather than fetching many rows.",
+    "- Use mssql_explain before running anything that may scan large tables; use mssql_job_start for long-running reads.",
+    "- Server-level statements (xp_cmdshell, sp_configure, DROP/ALTER DATABASE, logins/permissions, dynamic SQL…) are always refused.",
+  ];
+  if (conns.some((p) => !p.readOnly)) {
+    lines.push("- Writes on WRITE connections may return a preview and a confirmationToken: show the preview to the user and only re-run with the token after they approve.");
+  }
+  if (conns.some((p) => p.policy)) lines.push("- An access policy restricts some tables/columns; list columns explicitly instead of SELECT * if a query is refused.");
+  if (settings().instructions) lines.push("", settings().instructions!);
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// MCP server factory (one per stdio process, one per HTTP session)
+// ---------------------------------------------------------------------------
+const LIVE_SERVERS = new Set<Server>();
+
+function createMcpServer(identity: Identity): Server {
   const server = new Server(
-    {
-      name: "mssql-mcp-server",
-      version: packageVersion(),
-    },
+    { name: "mssql-mcp-server", version: packageVersion() },
     {
       capabilities: {
-        tools: {},
+        tools: { listChanged: true },
+        resources: { listChanged: true },
+        prompts: { listChanged: true },
       },
+      instructions: serverInstructions(identity),
     }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: TOOLS,
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listToolsFor(identity) }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
+    dispatchToolCall(request.params.name, request.params.arguments as Record<string, unknown> | undefined, identity, extra, server)
+  );
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: await listResourcesFor(identity) }));
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+    resourceTemplates: [
+      {
+        uriTemplate: "mssql://{connection}/{database}/tables",
+        name: "Tables of a database",
+        description: "Tables with row counts in the given database.",
+        mimeType: "application/json",
+      },
+      {
+        uriTemplate: "mssql://{connection}/{database}/table/{schema}/{table}",
+        name: "Table definition",
+        description: "Columns, keys and constraints of one table.",
+        mimeType: "application/json",
+      },
+    ],
   }));
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const toolName = request.params.name;
-    const startedAt = Date.now();
-    let failed = false;
-    try {
-      const { name, arguments: args } = request.params;
-
-      switch (name) {
-        case "mssql_query":
-          return {
-            content: [{ type: "text", text: await handleMssqlQuery(args as unknown as QueryArgs) }],
-          };
-
-        case "mssql_get_schema":
-          return {
-            content: [{ type: "text", text: await handleMssqlGetSchema(args as unknown as SchemaArgs) }],
-          };
-
-        case "mssql_get_stored_procedures":
-          return {
-            content: [{ type: "text", text: await handleMssqlGetStoredProcedures(args as unknown as StoredProcedureArgs) }],
-          };
-
-        case "mssql_monitor_locks":
-          return {
-            content: [{ type: "text", text: await handleMssqlMonitorLocks(args as unknown as MonitorLocksArgs) }],
-          };
-
-        case "mssql_monitor_usage":
-          return {
-            content: [{ type: "text", text: await handleMssqlMonitorUsage(args as unknown as MonitorUsageArgs) }],
-          };
-
-        case "mssql_test_connection":
-          return {
-            content: [{ type: "text", text: await handleTestConnection(args as unknown as TestConnectionArgs) }],
-          };
-
-        case "mssql_list_databases":
-          return {
-            content: [{ type: "text", text: await handleListDatabases(args as unknown as ListDatabasesArgs) }],
-          };
-
-        case "mssql_list_tables":
-          return {
-            content: [{ type: "text", text: await handleListTables(args as unknown as ListTablesArgs) }],
-          };
-
-        case "mssql_sample_data":
-          return {
-            content: [{ type: "text", text: await handleSampleData(args as unknown as SampleDataArgs) }],
-          };
-
-        case "mssql_get_relationships":
-          return {
-            content: [{ type: "text", text: await handleGetRelationships(args as unknown as GetRelationshipsArgs) }],
-          };
-
-        case "mssql_get_views":
-          return {
-            content: [{ type: "text", text: await handleGetViews(args as unknown as GetViewsArgs) }],
-          };
-
-        case "mssql_search_definitions":
-          return {
-            content: [{ type: "text", text: await handleSearchDefinitions(args as unknown as SearchDefinitionsArgs) }],
-          };
-
-        case "mssql_analyze_indexes":
-          return {
-            content: [{ type: "text", text: await handleAnalyzeIndexes(args as unknown as AnalyzeIndexesArgs) }],
-          };
-
-        case "mssql_analyze_storage":
-          return {
-            content: [{ type: "text", text: await handleAnalyzeStorage(args as unknown as AnalyzeStorageArgs) }],
-          };
-
-        case "mssql_index_fragmentation":
-          return {
-            content: [{ type: "text", text: await handleIndexFragmentation(args as unknown as IndexFragmentationArgs) }],
-          };
-
-        case "mssql_top_queries":
-          return {
-            content: [{ type: "text", text: await handleTopQueries(args as unknown as TopQueriesArgs) }],
-          };
-
-        case "mssql_performance_health":
-          return {
-            content: [{ type: "text", text: await handlePerformanceHealth(args as unknown as PerformanceHealthArgs) }],
-          };
-
-        case "mssql_find_blocking":
-          return {
-            content: [{ type: "text", text: await handleFindBlocking(args as unknown as FindBlockingArgs) }],
-          };
-
-        case "mssql_get_deadlocks":
-          return {
-            content: [{ type: "text", text: await handleGetDeadlocks(args as unknown as GetDeadlocksArgs) }],
-          };
-
-        default:
-          throw new Error(`Unknown tool: ${name}`);
-      }
-    } catch (error) {
-      failed = true;
-      // Full detail (stack, driver metadata) goes to the operator's log only;
-      // the caller gets the sanitized form. See describeError().
-      auditLog({
-        event: "call",
-        tool: toolName,
-        outcome: "error",
-        durationMs: Date.now() - startedAt,
-        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      });
-      if (!AUDIT_LOG) {
-        console.error(`[mssql-mcp] ${toolName} failed:`, error);
-      }
-      return {
-        content: [{ type: "text", text: `Error: ${describeError(error)}` }],
-        isError: true,
-      };
-    } finally {
-      // Runs after the successful `return` inside the switch above, so every
-      // invocation leaves exactly one outcome line in the audit trail.
-      if (!failed) {
-        auditLog({
-          event: "call",
-          tool: toolName,
-          outcome: "ok",
-          durationMs: Date.now() - startedAt,
-        });
-      }
-    }
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const text = await readResourceFor(request.params.uri, identity);
+    return { contents: [{ uri: request.params.uri, mimeType: "application/json", text }] };
   });
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: PROMPTS.map(({ name, description, arguments: a }) => ({ name, description, arguments: a })),
+  }));
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const p = PROMPTS.find((x) => x.name === request.params.name);
+    if (!p) throw new Error(`Unknown prompt '${request.params.name}'.`);
+    const a = (request.params.arguments ?? {}) as Record<string, string>;
+    for (const arg of p.arguments) if (arg.required && !a[arg.name]) throw new Error(`Prompt '${p.name}' needs argument '${arg.name}'.`);
+    return { description: p.description, messages: [{ role: "user", content: { type: "text", text: p.build(a) } }] };
+  });
 
+  LIVE_SERVERS.add(server);
+  server.onclose = () => LIVE_SERVERS.delete(server);
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// Config hot reload
+// ---------------------------------------------------------------------------
+function applySettings(next: ServerSettings): void {
+  const prev = SETTINGS;
+  SETTINGS = next;
+  PROFILE_CACHE.clear();
+  CREDENTIAL_CACHE.clear();
+  // Pools of connections whose definition changed (or that were removed) are
+  // closed; untouched connections keep their pools.
+  for (const key of [...POOLS.keys()]) {
+    const name = key.split("|")[0].split("#")[0];
+    const before = JSON.stringify(prev?.connections?.[name] ?? null);
+    const after = JSON.stringify(next.connections?.[name] ?? null);
+    if (before !== after) discardPool(key, "configuration changed", null);
+  }
+}
+
+function reloadSettings(reason: string): boolean {
+  try {
+    const loaded = loadSettings(SETTINGS_SOURCE.cli, process.env);
+    const previous = SETTINGS;
+    SETTINGS = loaded.settings;
+    const customErrors = validateCustomTools();
+    if (customErrors.length > 0) {
+      SETTINGS = previous;
+      throw new Error(customErrors.join("; "));
+    }
+    SETTINGS = previous;
+    applySettings(loaded.settings);
+    for (const w of loaded.warnings) console.error(`[mssql-mcp] WARNING: ${w}`);
+    console.error(`[mssql-mcp] configuration reloaded (${reason})`);
+    auditLog({ event: "config-reload", reason });
+    for (const s of LIVE_SERVERS) {
+      s.sendToolListChanged().catch(() => {});
+      s.sendResourceListChanged().catch(() => {});
+      s.sendPromptListChanged().catch(() => {});
+    }
+    return true;
+  } catch (err) {
+    console.error(`[mssql-mcp] configuration reload FAILED, keeping the previous configuration: ${(err as Error).message}`);
+    auditLog({ event: "config-reload-failed", reason, error: (err as Error).message });
+    return false;
+  }
+}
+
+function watchConfigFile(file: string): void {
+  let timer: NodeJS.Timeout | null = null;
+  fs.watchFile(file, { interval: 1000 }, (curr, prev) => {
+    if (curr.mtimeMs === prev.mtimeMs) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => reloadSettings(`${path.basename(file)} changed`), 300);
+  });
+  console.error(`[mssql-mcp] watching ${file} for changes`);
+}
+
+// ---------------------------------------------------------------------------
+// Status for the web UI and /healthz
+// ---------------------------------------------------------------------------
+function runtimeStatus(identity: Identity) {
+  return {
+    version: packageVersion(),
+    transport: settings().transport,
+    role: identity.role,
+    user: identity.user,
+    defaultConnection: settings().defaultConnection,
+    connections: visibleConnections(identity).map((c) => describeProfile(resolveProfile(c, identity))),
+    pools: [...POOLS.entries()].map(([key, e]) => ({
+      key: key.replace(/#obo:[^|]+/, "#obo"),
+      connected: Boolean(e.pool?.connected),
+      size: (e.pool as unknown as { size?: number } | null)?.size ?? 0,
+      available: (e.pool as unknown as { available?: number } | null)?.available ?? 0,
+      lastUsed: new Date(e.lastUsed).toISOString(),
+    })),
+    tools: listToolsFor(identity).map((t) => t.name),
+    jobs: [...JOBS.values()].filter((j) => j.status === "running").length,
+    liveSessions: LIVE_SERVERS.size,
+  };
+}
+
+function recentAudit(identity: Identity, limit = 100): Array<Record<string, unknown>> {
+  // Non-admin callers only see their own entries.
+  const all = RECENT_AUDIT.slice(-limit);
+  return identity.role === "admin" || identity.transport === "stdio" ? all : all.filter((e) => e.user === identity.user);
+}
+
+// Main server setup
+async function checkConnections(): Promise<boolean> {
+  let ok = true;
+  for (const name of connectionNames()) {
+    const identity: Identity = { ...STDIO_IDENTITY, role: settings().role ?? null };
+    try {
+      const profile = resolveProfile(name, identity);
+      if (profile.conn.auth?.type === "entra-obo") {
+        process.stdout.write(`- ${name}: skipped (entra-obo needs an HTTP caller's token)\n`);
+        continue;
+      }
+      const row = await callContext.run({ profile, database: null, identity }, async () => {
+        const r = await (await getPool()).request().query("SELECT @@SERVERNAME AS server, DB_NAME() AS db, SUSER_SNAME() AS login, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(30)) AS version");
+        return r.recordset[0];
+      });
+      process.stdout.write(`- ${name}: OK  server=${row.server} db=${row.db} login=${row.login} version=${row.version} mode=${profile.readOnly ? "read-only" : "write"}\n`);
+    } catch (err) {
+      ok = false;
+      process.stdout.write(`- ${name}: FAILED  ${describeError(err)}\n`);
+    }
+  }
+  await closeAllPools();
+  return ok;
+}
+
+async function main() {
+  let cli: CliOptions;
+  try {
+    cli = parseCli(process.argv.slice(2));
+  } catch (err) {
+    console.error(`mssql-mcp-server: ${(err as Error).message}\n\n${HELP_TEXT}`);
+    process.exit(2);
+  }
+  if (cli.help) {
+    process.stdout.write(HELP_TEXT);
+    process.exit(0);
+  }
+  if (cli.version) {
+    process.stdout.write(`${packageVersion()}\n`);
+    process.exit(0);
+  }
+  if (cli.envFile) loadEnvFile(cli.envFile);
+
+  const loaded = loadSettings(cli, process.env);
+  SETTINGS = loaded.settings;
+  SETTINGS_SOURCE = { configPath: loaded.configPath, cli };
+  for (const w of loaded.warnings) console.error(`[mssql-mcp] WARNING: ${w}`);
+  const customErrors = validateCustomTools();
+  if (customErrors.length > 0) throw new Error(`Invalid custom tools:\n  - ${customErrors.join("\n  - ")}`);
+  if (loaded.configPath) console.error(`[mssql-mcp] Loaded configuration from ${loaded.configPath}`);
+
+  if (cli.printConfig) {
+    process.stdout.write(JSON.stringify(redactSettings(SETTINGS), null, 2) + "\n");
+    process.exit(0);
+  }
+  if (cli.checkConfig) {
+    const ok = await checkConnections();
+    process.exit(ok ? 0 : 1);
+  }
+  if (cli.watchConfig) {
+    if (loaded.configPath) watchConfigFile(loaded.configPath);
+    else console.error("[mssql-mcp] WARNING: --watch-config given but no config file is in use; nothing to watch.");
+  }
+
+  if (SETTINGS.transport === "http") {
+    const { startHttpServer } = await import("./http.js");
+    await startHttpServer({
+      settings,
+      version: packageVersion(),
+      createMcpServer,
+      runtimeStatus,
+      recentAudit,
+      listTools: listToolsFor,
+      callTool: (identity, name, args) => dispatchToolCall(name, args, identity, {}, undefined),
+      gauges: () => [
+        { name: "mssql_mcp_pools_open", help: "Open connection pools.", value: POOLS.size },
+        { name: "mssql_mcp_sessions", help: "Live MCP sessions.", value: LIVE_SERVERS.size },
+        { name: "mssql_mcp_jobs_running", help: "Running background jobs.", value: [...JOBS.values()].filter((j) => j.status === "running").length },
+      ],
+    });
+    return;
+  }
+
+  const identity: Identity = { ...STDIO_IDENTITY, role: SETTINGS.role ?? null };
+  const defaultProfile = resolveProfile(SETTINGS.defaultConnection ?? "default", identity);
+  const server = createMcpServer(identity);
+  await server.connect(new StdioServerTransport());
+
+  const { host, instance } = splitServerAndInstance(defaultProfile.conn.server);
   console.error(
-    `MS SQL Server MCP Server running on stdio (mode: ${READ_ONLY ? "READ-ONLY" : "WRITE"}, server: ${config.server}, database: ${config.database || "(default)"})`
+    `MS SQL Server MCP Server running on stdio (mode: ${defaultProfile.readOnly ? "READ-ONLY" : "WRITE"}, server: ${host ?? (defaultProfile.conn.connectionString ? "(connection string)" : "localhost")}${instance ? `\\${instance}` : ""}, database: ${defaultProfile.conn.database || "(default)"}${connectionNames().length > 1 ? `, connections: ${connectionNames().join(", ")}` : ""}${identity.role ? `, role: ${identity.role}` : ""})`
   );
 
-  if (!config.database) {
+  if (!defaultProfile.conn.database && !defaultProfile.conn.connectionString) {
     // Without an explicit database the login lands in its default one (usually
     // master). That still connects, so the mistake is otherwise silent — and
     // every schema/storage tool would then report on the wrong database.
@@ -3043,17 +5826,14 @@ async function main() {
 }
 
 // Cleanup on exit
-process.on("SIGINT", async () => {
-  if (pool) await pool.close();
+async function shutdown(): Promise<void> {
+  await closeAllPools().catch(() => {});
   process.exit(0);
-});
-
-process.on("SIGTERM", async () => {
-  if (pool) await pool.close();
-  process.exit(0);
-});
+}
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());
 
 main().catch((error) => {
-  console.error("Fatal error:", error);
+  console.error("Fatal error:", error instanceof Error ? error.message : error);
   process.exit(1);
 });

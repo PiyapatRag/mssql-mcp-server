@@ -1,0 +1,100 @@
+// mssql-mcp-server configuration example (JSONC: comments and trailing commas allowed).
+//
+//   mssql-mcp-server --config ./config.jsonc [--watch-config]
+//
+// Secrets never need to be written here: use ${env:NAME}, ${env:NAME:-default}
+// or ${file:/run/secrets/name} (a relative path is resolved next to this file).
+{
+  // Used when a tool call names no "connection".
+  "defaultConnection": "reporting",
+
+  "connections": {
+    // Least-privilege read-only login (see scripts/create-readonly-login.sql).
+    "reporting": {
+      "description": "Sales reporting replica",
+      "server": "sql01.example.com",            // or "host\\INSTANCE" for a named instance
+      "port": 1433,
+      "database": "Sales",
+      "user": "mcp_readonly",
+      "password": "${file:./secrets/mcp_readonly.pw}",
+      "encrypt": true,
+      "applicationIntent": "ReadOnly",          // route to an Always On readable secondary
+      "allowedDatabases": ["Sales", "Reference"],
+      "allowedProcedures": ["dbo.GetMonthlyReport"],
+      // Verified against each statement's compiled plan (needs GRANT SHOWPLAN).
+      "policy": {
+        "deny": ["hr.*"],
+        "denyColumns": ["*.Ssn", "*.CreditCardNumber"]
+      }
+    },
+
+    // Azure SQL with Microsoft Entra ID (DefaultAzureCredential: managed
+    // identity, Azure CLI login, environment variables, ...).
+    "azure": {
+      "server": "myserver.database.windows.net",
+      "database": "AppDb",
+      "auth": { "type": "entra-default" },
+      "readOnly": true
+    },
+
+    // A write-enabled connection: every write needs explicit confirmation.
+    "ops": {
+      "connectionString": "${env:OPS_CONNECTION_STRING}",
+      "readOnly": false,
+      "writeConfirmation": "elicit",            // ask the user in the client; falls back to "token"
+      // Row-Level Security hook: set on every batch (see scripts/row-level-security-example.sql).
+      "sessionContext": { "tenant_id": 1 }
+    }
+  },
+
+  // Roles narrow what a caller may do. On HTTP the role comes from the
+  // caller's token; on stdio from --role / MSSQL_ROLE / "role" below.
+  "roles": {
+    "analyst": {
+      "connections": ["reporting"],
+      "tools": { "disabled": ["mssql_export_query", "mssql_job_*"] },
+      "policy": { "allow": ["sales.*", "dbo.Products"] }
+    },
+    "tenant": {
+      "connections": ["ops"],
+      "readOnly": true,
+      // Per-caller value from the verified JWT claim "tid".
+      "sessionContext": { "tenant_id": "${claim:tid}" }
+    },
+    "dba": {}
+  },
+
+  // Named, parameterized tools that appear in tools/list.
+  "customTools": [
+    {
+      "name": "customer_orders",
+      "description": "Most recent orders of one customer",
+      "connection": "reporting",
+      "sql": "SELECT TOP (50) OrderId, OrderDate, Amount, Status FROM sales.Orders WHERE CustomerId = @customerId ORDER BY OrderDate DESC",
+      "parameters": [{ "name": "customerId", "type": "int", "required": true, "description": "Customer id" }],
+      "maxRows": 50
+    }
+  ],
+
+  "tools": { "disabled": [] },
+  "audit": { "file": "/var/log/mssql-mcp/audit.jsonl", "maxBytes": 10485760, "maxFiles": 5 },
+  "export": { "dir": "/data/export", "maxRows": 1000000 },
+
+  // Only used with "transport": "http" (or --transport http).
+  "http": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "ui": true,
+    "metrics": true,
+    "allowedOrigins": ["https://claude.ai"],
+    "auth": {
+      "type": "jwt",
+      "jwksUri": "https://login.microsoftonline.com/${env:TENANT_ID}/discovery/v2.0/keys",
+      "issuer": "https://login.microsoftonline.com/${env:TENANT_ID}/v2.0",
+      "audience": "api://mssql-mcp",
+      "roleClaim": "roles",
+      "roleMap": { "Sql.Analyst": "analyst", "Sql.Tenant": "tenant", "Sql.Dba": "dba" },
+      "resourceMetadata": { "authorizationServers": ["https://login.microsoftonline.com/${env:TENANT_ID}/v2.0"] }
+    }
+  }
+}

@@ -66,3 +66,37 @@ jobs:
       - name: npm audit (full report)
         if: always()
         run: npm audit || true
+
+  integration:
+    name: Live SQL Server integration
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          # Throwaway password for the ephemeral CI container only.
+          MSSQL_SA_PASSWORD: "Ci-Only-Passw0rd!"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Ci-Only-Passw0rd!' -Q 'SELECT 1' || exit 1"
+          --health-interval 10s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - name: Integration test (stdio, least-privilege login, policy)
+        env:
+          MSSQL_IT_SERVER: 127.0.0.1
+          MSSQL_IT_PORT: "1433"
+          MSSQL_IT_SA_PASSWORD: "Ci-Only-Passw0rd!"
+        run: node scripts/integration-test.mjs

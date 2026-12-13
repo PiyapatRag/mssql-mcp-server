@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+build
+reports
+research_notes
+scripts
+*.md
+!README.md
+.env
+.env.*
+*.log
+*.jsonc
+config*.json
