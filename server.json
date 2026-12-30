@@ -7,12 +7,12 @@
     "url": "https://github.com/PiyapatRag/mssql-mcp-server",
     "source": "github"
   },
-  "version": "2.1.1",
+  "version": "2.2.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@piyapat/mssql-mcp-server",
-      "version": "2.1.1",
+      "version": "2.2.0",
       "transport": { "type": "stdio" },
       "environmentVariables": [
         { "name": "MSSQL_SERVER", "description": "Host or IP; host\\INSTANCE for a named instance", "isRequired": true },

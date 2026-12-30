@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-30
+
 ### Added
 
 - **Query hooks and user approval:** `hooks.pre` runs your own program before a
@@ -473,7 +475,8 @@ security-validation 117/117, live pentest 59/59, functional e2e 105/105.
 - Lock, blocking, and deadlock monitoring for SQL Server 2019/2022/2025
   (all editions incl. Express) with version/edition detection.
 
-[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.4...v2.1.0
 [2.0.4]: https://github.com/PiyapatRag/mssql-mcp-server/compare/v2.0.3...v2.0.4
