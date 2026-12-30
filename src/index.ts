@@ -32,6 +32,23 @@ import {
   parseIsolationLevel,
   redactSettings,
 } from "./config.js";
+import { runHook } from "./hooks.js";
+import {
+  classifyColumn,
+  errorForLog,
+  errorMayQuoteData,
+  hiddenAs,
+  hiddenKinds,
+  hideLiterals,
+  markCompileError,
+  maskRow,
+  maskValue,
+  scrub,
+  scrubResult,
+  BOTH_KINDS,
+  type Masker,
+  type MaskKind,
+} from "./masking.js";
 import { describePlan, extractPlanReferences, type PlanReferences, type PlanSummary } from "./plan.js";
 import { recordAuditMetric, recordToolCall, startToolSpan } from "./telemetry.js";
 
@@ -179,6 +196,14 @@ interface CallContext {
   signal?: AbortSignal;
   server?: Server;
   toolName?: string;
+  /** What this caller may not see (masking). One object per call, shared by derived contexts. */
+  mask?: MaskState;
+}
+
+interface MaskState {
+  hide: ReadonlySet<MaskKind>;
+  /** Set once the running statement is known to touch hidden data: its errors may quote it. */
+  sensitive: boolean;
 }
 
 const callContext = new AsyncLocalStorage<CallContext>();
@@ -364,7 +389,7 @@ const RECENT_AUDIT: Array<Record<string, unknown>> = [];
 const RECENT_AUDIT_MAX = 200;
 
 function truncateForLog(text: string, max = AUDIT_QUERY_MAX_CHARS): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
+  const oneLine = (maskingOn() ? hideLiterals(text) : text).replace(/\s+/g, " ").trim();
   return oneLine.length > max ? `${oneLine.slice(0, max)}…[+${oneLine.length - max} chars]` : oneLine;
 }
 
@@ -392,6 +417,18 @@ function writeAuditFile(line: string): void {
   }
 }
 
+/** Logs are masked for everyone, including callers in masking.showTo: a log has other readers. */
+function maskingOn(): boolean {
+  return SETTINGS?.masking !== undefined && SETTINGS.masking.enabled !== false;
+}
+
+function maskStateFor(identity: Identity): MaskState | undefined {
+  const masking = settings().masking;
+  if (!masking || masking.enabled === false) return undefined;
+  const hide = hiddenKinds(masking, identity);
+  return hide.size > 0 ? { hide, sensitive: false } : undefined;
+}
+
 function auditLog(entry: Record<string, unknown>): void {
   const audit = SETTINGS?.audit;
   const enabled = audit ? audit.enabled !== false : AUDIT_LOG;
@@ -412,6 +449,9 @@ function auditLog(entry: Record<string, unknown>): void {
         : {}),
     };
     if (audit?.logQueryText === false && "query" in full) full.query = "[redacted]";
+    if (maskingOn()) {
+      for (const key of ["error", "reason"]) if (typeof full[key] === "string") full[key] = scrub(full[key] as string, BOTH_KINDS);
+    }
     const line = JSON.stringify(full);
     console.error(`[mssql-mcp][audit] ${line}`);
     writeAuditFile(line);
@@ -435,8 +475,13 @@ function auditLog(entry: Record<string, unknown>): void {
 const VERBOSE_ERRORS = (process.env.MSSQL_VERBOSE_ERRORS ?? "false").trim().toLowerCase() === "true";
 const ERROR_MESSAGE_MAX_CHARS = 300;
 
-function describeError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
+function describeError(error: unknown, mask = callContext.getStore()?.mask): string {
+  if (mask?.sensitive && errorMayQuoteData(error)) {
+    const number = (error as { number?: unknown }).number;
+    return `The statement failed${typeof number === "number" ? ` [SQL error ${number}]` : ""}. The message is hidden because the statement uses hidden columns.`;
+  }
+  const text = error instanceof Error ? error.message : String(error);
+  const raw = mask ? scrub(text, mask.hide) : text;
   if (SETTINGS?.verboseErrors ?? VERBOSE_ERRORS) return raw;
 
   const firstLine = raw.split(/\r?\n/)[0].trim();
@@ -1968,6 +2013,17 @@ function buildToolDefinitions(view: ToolView): Tool[] {
     ),
     tool(
       view,
+      "mssql_get_dependencies",
+      "What uses a table, view, procedure or function (views, procedures, triggers, foreign keys, synonyms), and what it uses. Check this before changing or dropping an object.",
+      {
+        objectName: { type: "string", description: "Object name ('Name' or 'schema.Name')." },
+        direction: { type: "string", enum: ["both", "used_by", "uses"], default: "both", description: "Which side to list." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      },
+      ["objectName"]
+    ),
+    tool(
+      view,
       "mssql_profile_table",
       "Profile a table's columns: null %, distinct count, min/max, average and stdev (numeric), average/max length (text), and the most frequent values. Use sampleRows on large tables.",
       {
@@ -1982,9 +2038,9 @@ function buildToolDefinitions(view: ToolView): Tool[] {
     tool(
       view,
       "mssql_analyze_indexes",
-      "Index usage statistics (seeks/scans/lookups/updates) and the optimizer's missing-index suggestions for the current database.",
+      "Indexes with their columns and usage (seeks/scans/lookups/updates), indexes that are never read, redundant indexes, and the optimizer's missing-index suggestions.",
       {
-        tableName: { type: "string", description: "Only indexes on this table." },
+        tableName: { type: "string", description: "Only this table ('Table' or 'schema.Table')." },
         response_format: { ...FORMAT_MD_JSON, default: "markdown" },
       }
     ),
@@ -2035,6 +2091,16 @@ function buildToolDefinitions(view: ToolView): Tool[] {
       "mssql_performance_health",
       "Health check: top waits (benign waits filtered), memory and workload counters, and rule-based recommendations.",
       { response_format: { ...FORMAT_MD_JSON, default: "markdown" } }
+    ),
+    tool(
+      view,
+      "mssql_health_check",
+      "Server health check with prioritized findings: risky configuration and database settings, missing backups, CHECKDB age and damaged pages, failed Agent jobs, slow disks. Read-only.",
+      {
+        sections: { type: "array", items: { type: "string", enum: Object.keys(HEALTH_SECTIONS) }, description: "Sections to check (default: all)." },
+        details: { type: "boolean", description: "Also return the rows behind the findings (default false)." },
+        response_format: { ...FORMAT_MD_JSON, default: "markdown" },
+      }
     ),
     tool(
       view,
@@ -2145,6 +2211,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   mssql_get_views: handleGetViews,
   mssql_search_objects: handleSearchObjects,
   mssql_search_definitions: handleSearchDefinitions,
+  mssql_get_dependencies: handleGetDependencies,
   mssql_profile_table: handleProfileTable,
   mssql_analyze_indexes: handleAnalyzeIndexes,
   mssql_analyze_storage: handleAnalyzeStorage,
@@ -2152,6 +2219,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   mssql_top_queries: handleTopQueries,
   mssql_query_store: handleQueryStore,
   mssql_performance_health: handlePerformanceHealth,
+  mssql_health_check: handleHealthCheck,
   mssql_find_blocking: handleFindBlocking,
   mssql_get_deadlocks: handleGetDeadlocks,
   mssql_job_start: handleJobStart,
@@ -2397,6 +2465,8 @@ interface GuardResult {
   /** True when the statement only reads (or writes session-local temp objects). */
   isRead: boolean;
   classification: QueryClassification;
+  /** Hides values this caller may not see; null when masking does not apply. */
+  masker: Masker | null;
 }
 
 async function guardStatement(query: string, params: BoundParam[], opts: { skipPolicy?: boolean } = {}): Promise<GuardResult> {
@@ -2441,17 +2511,23 @@ async function guardStatement(query: string, params: BoundParam[], opts: { skipP
     }
   }
 
-  if ((profile.policy || profile.allowedDatabases) && !opts.skipPolicy) {
+  const hide = currentCtx().mask?.hide;
+  let refs: PlanReferences[] = [];
+  if (hide || ((profile.policy || profile.allowedDatabases) && !opts.skipPolicy)) {
     // Refused before anything is compiled: even compiling under SHOWPLAN_XML
     // executes SET statements, so `SET QUOTED_IDENTIFIER OFF` would change the
     // diag connection that verifies the next caller's statement.
     const sessionChange = findReadOnlyForbidden(query);
     if (sessionChange === "SET <session option>" || sessionChange === "USE") {
-      rejectStatement("policy", `Access policy: ${sessionChange} statements are not allowed on a connection with an access policy or database allow-list; they change how later statements are verified.`, query);
+      rejectStatement("policy", `Access policy: ${sessionChange} statements are not allowed on a connection with an access policy, database allow-list or masking; they change how later statements are verified.`, query);
     }
-    await enforcePolicy(query, params);
+    refs = await enforcePolicy(query, params);
   }
-  return { isRead: isRead || (profile.readOnly && classification.kind === "exec"), classification };
+  return {
+    isRead: isRead || (profile.readOnly && classification.kind === "exec"),
+    classification,
+    masker: hide ? await buildMasker(query, params, refs, hide) : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2677,10 +2753,10 @@ function checkReferencesAgainstPolicy(refs: PlanReferences, policy: CompiledPoli
   }
   if (refs.remote) return "the statement accesses a linked server, which cannot be verified against the access policy";
   for (const fn of refs.functions) {
-    const parts = fn.split(".").map((x) => unbracketName(x));
-    const schema = parts.length >= 2 ? parts[parts.length - 2] : null;
-    const db = parts.length >= 3 ? parts[parts.length - 3] : null;
-    if (!isSystemObject(db, schema)) {
+    if (LEAKY_FUNCTIONS.has(functionName(fn)) && (policy.allowLists.length > 0 || policy.deny.length > 0 || policy.denyColumns.length > 0)) {
+      return `${functionName(fn)} returns raw values of any table, which cannot be verified against the access policy`;
+    }
+    if (!isSystemFunction(fn)) {
       return `the statement calls function ${fn}, whose body is not visible in the plan and so cannot be verified against the access policy`;
     }
   }
@@ -2705,8 +2781,25 @@ function checkReferencesAgainstPolicy(refs: PlanReferences, policy: CompiledPoli
         return `column ${[c.schema, c.table, c.column].filter(Boolean).join(".")} is denied by policy (${d.source}); if the query uses SELECT *, list the columns you need explicitly`;
       }
     }
+    // Base tables behind an indexed view are listed as columns only.
+    if (refs.indexedViews.length > 0) {
+      for (const d of policy.deny) {
+        if (patternMatches(d, c.database, c.schema, c.table)) return `access to ${[c.schema, c.table].filter(Boolean).join(".")} is denied by policy (${d.source})`;
+      }
+    }
   }
   return null;
+}
+
+// System functions that hand out table contents without naming the table.
+// ponytail: a fixed list; extend it if SQL Server grows another one.
+const LEAKY_FUNCTIONS = new Set(["dm_db_stats_histogram", "fn_dblog", "fn_dump_dblog"]);
+
+const functionName = (fn: string): string => unbracketName(fn.split(".").pop() ?? "").toLowerCase();
+
+function isSystemFunction(fn: string): boolean {
+  const parts = fn.split(".").map((x) => unbracketName(x));
+  return isSystemObject(parts.length >= 3 ? parts[parts.length - 3] : null, parts.length >= 2 ? parts[parts.length - 2] : null);
 }
 
 function unbracketName(s: string): string {
@@ -2734,14 +2827,22 @@ function checkDatabaseFence(refs: PlanReferences, allowed: string[]): string | n
   return null;
 }
 
-async function enforcePolicy(query: string, params: BoundParam[]): Promise<void> {
+async function enforcePolicy(query: string, params: BoundParam[]): Promise<PlanReferences[]> {
   const profile = currentProfile();
   const policy = profile.policy ?? (profile.allowedDatabases ? NO_OBJECT_RESTRICTIONS : null);
-  if (!policy) return;
+  const mask = currentCtx().mask;
+  if (!policy && !mask) return [];
   let captured: CapturedPlan;
   try {
     captured = await capturePlan(query, params, "estimated");
   } catch (err) {
+    markCompileError(err);
+    // Nothing ran, so a compile error is the caller's own mistake: show it (the
+    // log gets the masked form). Only a missing permission needs explaining.
+    if (maskingOn() && typeof (err as { number?: unknown }).number === "number" && (err as { number: number }).number !== 262) throw err;
+    if (!policy) {
+      rejectStatement("masking", `Masking is on and this statement could not be checked for hidden columns (${describeError(err)}). The login needs GRANT SHOWPLAN in this database.`, query);
+    }
     rejectStatement(
       "policy",
       `An access policy or database allow-list is active and this statement could not be compiled for verification (${describeError(err)}). ` +
@@ -2750,14 +2851,136 @@ async function enforcePolicy(query: string, params: BoundParam[]): Promise<void>
     );
   }
   if (captured.plans.length === 0) {
-    rejectStatement("policy", "An access policy or database allow-list is active and no plan was produced to verify this statement against.", query);
+    rejectStatement("policy", "An access policy, database allow-list or masking is active and no plan was produced to verify this statement against.", query);
   }
+  const all: PlanReferences[] = [];
   for (const xml of captured.plans) {
     const refs = extractPlanReferences(xml);
+    all.push(refs);
+    const restricted = Boolean(policy && (policy.deny.length > 0 || policy.denyColumns.length > 0));
+    if (refs.indexedViews.length > 0 && (restricted || mask)) refs.unverified = !(await addIndexedViewColumns(refs));
+    if (refs.unverified && restricted) {
+      rejectStatement("policy", "Access policy: the plan reads an indexed view whose base columns could not be listed (the login needs VIEW DEFINITION on it), so it cannot be verified.", query);
+    }
+    if (!policy) continue;
     const violation =
       checkReferencesAgainstPolicy(refs, policy) ?? (profile.allowedDatabases ? checkDatabaseFence(refs, profile.allowedDatabases) : null);
     if (violation) rejectStatement("policy", `Access policy: ${violation}.`, query);
   }
+  return all;
+}
+
+/**
+ * The optimizer can answer a query on a base table from an indexed view, and
+ * then lists only the view's own (possibly renamed) columns. Add the base
+ * columns behind it. False when they cannot be determined.
+ */
+async function addIndexedViewColumns(refs: PlanReferences): Promise<boolean> {
+  const quote = (n: string) => `[${n.replace(/\]/g, "]]")}]`;
+  try {
+    for (const v of refs.indexedViews) {
+      const { recordset } = await (await getPool())
+        .request()
+        .input("view", sql.NVarChar, `${quote(v.schema ?? "dbo")}.${quote(v.table)}`)
+        .query(`
+          SELECT referenced_schema_name AS s, referenced_entity_name AS t, referenced_minor_name AS c
+          FROM ${v.database ? `${quote(v.database)}.` : ""}sys.dm_sql_referenced_entities(@view, 'OBJECT') WHERE referenced_minor_name IS NOT NULL`);
+      if (recordset.length === 0) return false;
+      for (const r of recordset) refs.columns.push({ database: v.database, schema: r.s, table: r.t, column: r.c });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decide what to hide in this statement's results. Only output columns that are
+ * PROVEN to be a plain, harmless table column are shown once the statement
+ * touches a hidden column; everything else is hidden.
+ *
+ * ponytail: a hidden column used only in WHERE also hides computed columns
+ * (`SELECT COUNT(*) ... WHERE Email = @e`). Tracing expressions through the plan
+ * would allow those; do it if that turns out to matter.
+ */
+async function buildMasker(query: string, params: BoundParam[], plans: PlanReferences[], hide: ReadonlySet<MaskKind>): Promise<Masker> {
+  const masking = settings().masking!;
+  const hidden = (name: string): MaskKind | null => {
+    const kind = classifyColumn(name, masking);
+    return kind !== "ignored" && kind !== null && hide.has(kind) ? kind : null;
+  };
+  const worst: MaskKind = hide.has("secret") ? "secret" : "pii";
+  const masker: Masker = { hide, settings: masking, sensitive: null, origin: new Map() };
+  const touch = (kind: MaskKind | null) => {
+    if (kind && masker.sensitive !== "secret") masker.sensitive = kind;
+  };
+
+  const statements = plans.flatMap((p) => p.statements);
+  const columns = plans.flatMap((p) => p.columns);
+  for (const c of columns) touch(hidden(c.column));
+  const opaque = plans.length === 0 || plans.some(
+    (p) =>
+      p.remote ||
+      p.unverified ||
+      p.statements.length === 0 ||
+      p.functions.some((f) => LEAKY_FUNCTIONS.has(functionName(f)) || !isSystemFunction(f)) ||
+      p.statements.some((s) => {
+        if (s.hasPlan) return false;
+        const type = s.type.toUpperCase();
+        if (type === "EXECUTE PROC") return !s.expanded || /\bsp_(?:executesql|sqlexec)\b/i.test(s.text);
+        // DBCC SHOW_STATISTICS, dynamic SQL strings, ...: may return anything.
+        return !POLICY_NO_PLAN_OK.has(type) && !/^[\s;]*CREATE\s+TABLE\s+#/i.test(s.text);
+      })
+  );
+  // The plan names sys.sql_logins' hash column nowhere.
+  if (opaque || /password_?hash/i.test(query)) touch(worst);
+
+  // Only the first result set of a single statement can be described: with
+  // `SELECT Name ...; SELECT Password AS Name ...` the answer covers one of them.
+  if (statements.filter((s) => s.hasPlan).length === 1 && statements.every((s) => s.element === "StmtSimple")) {
+    const known = new Set(columns.map((c) => `${c.schema}|${c.table}|${c.column}`.toLowerCase()));
+    const indirect = new Set(plans.flatMap((p) => [...p.functions.map(functionName), ...p.indexedViews.map((v) => v.table.toLowerCase())]));
+    try {
+      const { recordset } = await (await getPool())
+        .request()
+        .input("q", sql.NVarChar(sql.MAX), query)
+        .input("p", sql.NVarChar(sql.MAX), params.map((p) => `@${p.name} ${tsqlTypeFor(p.type, p.value)}${p.output ? " OUTPUT" : ""}`).join(", ") || null)
+        .query(`
+          SELECT name, source_schema AS s, source_table AS t, source_column AS c, is_computed_column AS computed
+          FROM sys.dm_exec_describe_first_result_set(@q, @p, 1) WHERE ISNULL(is_hidden, 0) = 0`);
+      const unproven = new Set<string>();
+      for (const r of recordset as unknown as Array<{ name: string | null; s: string | null; t: string | null; c: string | null; computed: boolean | null }>) {
+        const name = r.name ?? "";
+        const kind = r.c ? hidden(r.c) : null;
+        touch(kind);
+        const proven = r.c && !r.computed && !indirect.has(String(r.t).toLowerCase()) && known.has(`${r.s}|${r.t}|${r.c}`.toLowerCase());
+        const before = masker.origin.get(name);
+        if (kind) masker.origin.set(name, kind);
+        else if (!proven) unproven.add(name);
+        else if (!before) masker.origin.set(name, classifyColumn(r.c!, masking) === "ignored" ? "ignored" : "clean");
+        else if (before === "ignored") masker.origin.set(name, "clean");
+      }
+      // Two columns may share a name; one unproven one spoils both.
+      for (const name of unproven) if (["clean", "ignored"].includes(masker.origin.get(name) ?? "")) masker.origin.delete(name);
+    } catch {
+      masker.origin.clear(); // unknown origin: hidden if the statement is sensitive
+    }
+  }
+  if (masker.sensitive) currentCtx().mask!.sensitive = true;
+  return masker;
+}
+
+/** Statements of other sessions carry their literals: keep the statement, hide the values. */
+function hideOthersSql<T extends Record<string, unknown>>(rows: T[]): T[] {
+  if (!callContext.getStore()?.mask) return rows;
+  for (const row of rows as Record<string, unknown>[]) {
+    for (const key of ["query_text", "current_statement", "last_sql"]) if (typeof row[key] === "string") row[key] = hideLiterals(row[key] as string);
+  }
+  return rows;
+}
+
+function bigintColumns(cols: unknown): Set<string> {
+  return new Set(Object.entries((cols ?? {}) as Record<string, { type?: unknown }>).filter(([, c]) => c?.type === sql.BigInt).map(([n]) => n));
 }
 
 // Table-level policy check for metadata tools (schema listing, sample data):
@@ -2803,7 +3026,7 @@ type QueryPage = {
 // so rows before the offset are skipped as they stream past. When the first
 // set is read to its end, later result sets (a batch or procedure returning
 // several) are collected too, each capped at `limit` rows.
-async function streamQueryPage(query: string, offset: number, limit: number, params: BoundParam[] = []): Promise<QueryPage> {
+async function streamQueryPage(query: string, offset: number, limit: number, params: BoundParam[] = [], masker: Masker | null = null): Promise<QueryPage> {
   const dbPool = await getPool();
   const request = dbPool.request();
   request.stream = true;
@@ -2812,6 +3035,7 @@ async function streamQueryPage(query: string, offset: number, limit: number, par
   const rows: Record<string, unknown>[] = [];
   let columns: string[] = [];
   let recordsetIndex = -1;
+  let bigint = new Set<string>();
   let scanned = 0;
   let hasMore = false;
   let stoppedEarly = false;
@@ -2822,6 +3046,7 @@ async function streamQueryPage(query: string, offset: number, limit: number, par
 
   request.on("recordset", (cols: Record<string, unknown>) => {
     recordsetIndex += 1;
+    bigint = bigintColumns(cols);
     if (recordsetIndex === 0) columns = Object.keys(cols ?? {});
     else if (!stoppedEarly && additional.length < MAX_ADDITIONAL_SETS) {
       additional.push({ columns: Object.keys(cols ?? {}), rows: [], rowCount: 0, truncated: false });
@@ -2830,11 +3055,12 @@ async function streamQueryPage(query: string, offset: number, limit: number, par
 
   request.on("row", (row: Record<string, unknown>) => {
     if (stoppedEarly) return;
+    const shown = () => (masker ? maskRow(masker, row, recordsetIndex, bigint) : row);
     if (recordsetIndex > 0) {
       const set = additional[recordsetIndex - 1];
       if (!set) return;
       set.rowCount += 1;
-      if (set.rows.length < limit) set.rows.push(row);
+      if (set.rows.length < limit) set.rows.push(shown());
       else set.truncated = true;
       return;
     }
@@ -2842,7 +3068,7 @@ async function streamQueryPage(query: string, offset: number, limit: number, par
     scanned += 1;
     if (scanned <= offset) return; // still skipping to the start of the page
     if (rows.length < limit) {
-      rows.push(row);
+      rows.push(shown());
       return;
     }
 
@@ -3080,7 +3306,8 @@ async function handleMssqlQuery(args: QueryArgs): Promise<string> {
     query,
     offset,
     limit,
-    params
+    params,
+    guard.masker
   );
 
   auditLog({
@@ -3184,7 +3411,7 @@ async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
     const filters = `t.TABLE_TYPE = 'BASE TABLE'${parts ? " AND t.TABLE_NAME = @tableName" : ""}${schemaFilter ? " AND t.TABLE_SCHEMA = @schemaName" : ""}`;
     const query = `
       WITH tbl AS (
-        SELECT TOP (@limit) t.TABLE_SCHEMA, t.TABLE_NAME
+        SELECT TOP (@limit) t.TABLE_SCHEMA, t.TABLE_NAME, OBJECT_ID(QUOTENAME(t.TABLE_SCHEMA) + '.' + QUOTENAME(t.TABLE_NAME)) AS OBJ_ID
         FROM INFORMATION_SCHEMA.TABLES t
         WHERE ${filters}
         ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME
@@ -3203,7 +3430,8 @@ async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
         CASE WHEN fk.COLUMN_NAME IS NOT NULL THEN 'YES' ELSE 'NO' END AS IS_FOREIGN_KEY,
         fk.REFERENCED_SCHEMA_NAME,
         fk.REFERENCED_TABLE_NAME,
-        fk.REFERENCED_COLUMN_NAME
+        fk.REFERENCED_COLUMN_NAME,
+        CAST(ep.value AS nvarchar(4000)) AS DESCRIPTION
       FROM tbl t
       INNER JOIN INFORMATION_SCHEMA.COLUMNS c
         ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
@@ -3224,9 +3452,15 @@ async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
           ON rc.UNIQUE_CONSTRAINT_SCHEMA = ku2.CONSTRAINT_SCHEMA AND rc.UNIQUE_CONSTRAINT_NAME = ku2.CONSTRAINT_NAME
           AND ku.ORDINAL_POSITION = ku2.ORDINAL_POSITION
       ) fk ON c.TABLE_SCHEMA = fk.TABLE_SCHEMA AND c.TABLE_NAME = fk.TABLE_NAME AND c.COLUMN_NAME = fk.COLUMN_NAME
+      LEFT JOIN sys.extended_properties ep
+        ON ep.class = 1 AND ep.name = 'MS_Description' AND ep.major_id = t.OBJ_ID AND ep.minor_id = COLUMNPROPERTY(t.OBJ_ID, c.COLUMN_NAME, 'ColumnId')
       ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION;
 
       SELECT COUNT(*) AS total_tables FROM INFORMATION_SCHEMA.TABLES t WHERE ${filters};
+
+      SELECT s.name AS schema_name, o.name AS table_name, CAST(ep.value AS nvarchar(4000)) AS description
+      FROM sys.extended_properties ep INNER JOIN sys.tables o ON o.object_id = ep.major_id INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE ep.class = 1 AND ep.minor_id = 0 AND ep.name = 'MS_Description'${parts ? " AND o.name = @tableName" : ""}${schemaFilter ? " AND s.name = @schemaName" : ""};
     `;
 
     const result = await request.query(query);
@@ -3243,17 +3477,23 @@ async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
       tables.get(key)!.push(row);
     }
     const truncated = totalTables > limit;
+    const tableDescriptions: Record<string, string> = Object.fromEntries(
+      (recordsets[2] ?? []).map((r) => [`${r.schema_name}.${r.table_name}`, r.description]).filter(([name, text]) => text && tables.has(name))
+    );
 
     if (response_format === "json") {
-      return JSON.stringify({ totalTables, returnedTables: tables.size, truncated, columns: rows }, null, 2);
+      return JSON.stringify({ totalTables, returnedTables: tables.size, truncated, tableDescriptions, columns: rows }, null, 2);
     }
     if (rows.length === 0) return parts ? `_Table '${args.tableName}' not found (or not visible to this connection)._` : "_No tables found._";
 
     const sections: string[] = [];
     for (const [name, cols] of tables) {
+      // The column is left out when nothing is documented, to keep the output short.
+      const described = cols.some((c) => c.DESCRIPTION);
       sections.push(`### ${name}`);
-      sections.push("| Column | Type | Nullable | Default | PK | FK | References |");
-      sections.push("| --- | --- | --- | --- | --- | --- | --- |");
+      if (tableDescriptions[name]) sections.push(markdownCell(tableDescriptions[name]), "");
+      sections.push(`| Column | Type | Nullable | Default | PK | FK | References |${described ? " Description |" : ""}`);
+      sections.push(`| --- | --- | --- | --- | --- | --- | --- |${described ? " --- |" : ""}`);
       for (const col of cols) {
         const type =
           col.CHARACTER_MAXIMUM_LENGTH === -1
@@ -3267,7 +3507,7 @@ async function handleMssqlGetSchema(args: SchemaArgs): Promise<string> {
           ? `${col.REFERENCED_SCHEMA_NAME}.${col.REFERENCED_TABLE_NAME}.${col.REFERENCED_COLUMN_NAME}`
           : "";
         sections.push(
-          `| ${col.COLUMN_NAME} | ${type} | ${col.IS_NULLABLE} | ${markdownCell(col.COLUMN_DEFAULT ?? "")} | ${col.IS_PRIMARY_KEY} | ${col.IS_FOREIGN_KEY} | ${ref} |`
+          `| ${col.COLUMN_NAME} | ${type} | ${col.IS_NULLABLE} | ${markdownCell(col.COLUMN_DEFAULT ?? "")} | ${col.IS_PRIMARY_KEY} | ${col.IS_FOREIGN_KEY} | ${ref} |${described ? ` ${markdownCell(col.DESCRIPTION ?? "")} |` : ""}`
         );
       }
       sections.push("");
@@ -3420,7 +3660,7 @@ async function handleMssqlMonitorLocks(args: MonitorLocksArgs): Promise<string> 
   `;
 
   const result = await dbPool.request().input("limit", sql.Int, limit).query(query);
-  const locks = result.recordset.map(({ total_locks, ...rest }) => rest);
+  const locks = hideOthersSql(result.recordset).map(({ total_locks, ...rest }) => rest);
   const total: number = result.recordset[0]?.total_locks ?? 0;
 
   if (response_format === "json") {
@@ -3506,7 +3746,7 @@ async function handleMssqlMonitorUsage(args: MonitorUsageArgs): Promise<string> 
   ]);
 
   const stats = statsResult.recordset[0];
-  const queries = topQueriesResult.recordset;
+  const queries = hideOthersSql(topQueriesResult.recordset);
   const memory = memoryResult.recordset;
 
   if (response_format === "json") {
@@ -3653,6 +3893,7 @@ async function handleTestConnection(args: TestConnectionArgs): Promise<string> {
     server_mode: isReadOnly() ? "read-only" : "write",
     connection: currentProfile().name,
     tools_supported: row.major >= MIN_SUPPORTED_MAJOR || editionClass.startsWith("Azure"),
+    login_warning: await privilegedLoginWarning().catch(() => null),
   };
 
   if (response_format === "json") {
@@ -3668,6 +3909,7 @@ async function handleTestConnection(args: TestConnectionArgs): Promise<string> {
     `- Login: ${info.login_name}`,
     `- Server time: ${info.server_time}`,
     `- Mode: **${info.server_mode}**`,
+    ...(info.login_warning ? ["", `⚠️ ${info.login_warning}`] : []),
     "",
     `> ${EDITION_NOTES[editionClass]}`,
   ].join("\n");
@@ -3724,16 +3966,19 @@ async function handleListTables(args: ListTablesArgs): Promise<string> {
       s.name AS schema_name,
       t.name AS table_name,
       SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END) AS row_count,
-      CAST(SUM(a.total_pages) * 8.0 / 1024 AS DECIMAL(12, 2)) AS total_mb
+      CAST(SUM(a.total_pages) * 8.0 / 1024 AS DECIMAL(12, 2)) AS total_mb,
+      (SELECT CAST(ep.value AS nvarchar(4000)) FROM sys.extended_properties ep
+       WHERE ep.class = 1 AND ep.major_id = t.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description') AS description
     FROM sys.tables t
     INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
     INNER JOIN sys.partitions p ON t.object_id = p.object_id
     INNER JOIN sys.allocation_units a ON p.partition_id = a.container_id
     ${schemaName ? "WHERE s.name = @schemaName" : ""}
-    GROUP BY s.name, t.name
+    GROUP BY s.name, t.name, t.object_id
     ORDER BY s.name, t.name
   `);
   const rows = result.recordset.filter((r: Record<string, any>) => tableVisibleUnderPolicy(r.schema_name, r.table_name));
+  if (!rows.some((r) => r.description)) for (const r of rows) delete r.description;
   if (response_format === "json") return JSON.stringify(rows, null, 2);
   const out = renderRows(rows, response_format, "_No tables found._");
   return response_format === "markdown" && result.recordset.length === limit
@@ -3760,10 +4005,11 @@ async function handleSampleData(args: SampleDataArgs): Promise<string> {
       selectList = visible.map((c: Record<string, any>) => `[${String(c.name).replace(/\]/g, "]]")}]`).join(", ");
     }
     const statement = `SELECT TOP (${top}) ${selectList} FROM ${quoted}`;
-    await guardStatement(statement, []);
+    const { masker } = await guardStatement(statement, []);
     const dbPool = await getPool();
     const result = await dbPool.request().query(withLockTimeout(statement));
-    const data = result.recordset ?? [];
+    const bigint = bigintColumns(result.recordset?.columns);
+    const data = (result.recordset ?? []).map((r: Record<string, unknown>) => (masker ? maskRow(masker, r, 0, bigint) : r));
     const label = parts.database ? `[${parts.database}].${quoted}` : quoted;
 
     if (response_format === "json") return JSON.stringify({ table: args.tableName, rows: data.length, data }, null, 2);
@@ -3891,68 +4137,157 @@ async function handleSearchDefinitions(args: SearchDefinitionsArgs): Promise<str
   ].join("\n");
 }
 
+type IndexInfo = {
+  table: string;
+  name: string;
+  id: number;
+  /** Rowstore nonclustered, enabled, and not enforcing uniqueness: safe to consider for removal. */
+  removable: boolean;
+  covers: boolean;
+  keys: string[];
+  includes: string[];
+  filter: string | null;
+};
+
+// A removable index is redundant when another nonclustered index on the table
+// starts with the same keys and holds every included column.
+function findRedundantIndexes(indexes: IndexInfo[]): Array<{ table: string; index: string; coveredBy: string }> {
+  const byTable = new Map<string, IndexInfo[]>();
+  for (const i of indexes) byTable.set(i.table, [...(byTable.get(i.table) ?? []), i]);
+  const contains = (b: IndexInfo, a: IndexInfo): boolean => {
+    if (!b.covers || a.filter !== b.filter || a.keys.length === 0 || !a.keys.every((k, n) => b.keys[n] === k)) return false;
+    const held = new Set([...b.keys.map((k) => k.replace(/ DESC$/, "")), ...b.includes]);
+    return a.includes.every((c) => held.has(c));
+  };
+  return indexes.filter((a) => a.removable).flatMap((a) => {
+    // Of two identical indexes only the newer one is reported.
+    const by = byTable.get(a.table)!.find((b) => b.id !== a.id && contains(b, a) && !(b.removable && contains(a, b) && b.id > a.id));
+    return by ? [{ table: a.table, index: a.name, coveredBy: by.name }] : [];
+  });
+}
+
+const INDEX_ROWS_SHOWN = 200;
+
 async function handleAnalyzeIndexes(args: AnalyzeIndexesArgs): Promise<string> {
-  const { tableName, response_format = "markdown" } = args;
-  const dbPool = await getPool();
+  const { response_format = "markdown" } = args;
+  return withObjectName(args.tableName, async (parts) => {
+    const dbPool = await getPool();
+    const run = async (text: string): Promise<Array<Record<string, any>>> => {
+      const request = dbPool.request();
+      if (parts) request.input("tableName", sql.NVarChar, parts.name).input("schemaName", sql.NVarChar, parts.schema ?? null);
+      return (await request.query(text)).recordset;
+    };
+    const filter = parts ? "AND t.name = @tableName AND (@schemaName IS NULL OR s.name = @schemaName)" : "";
+    const [indexRows, columnRows, missingRows, started] = await Promise.all([
+      run(`
+        SELECT s.name AS schema_name, t.name AS table_name, i.name AS index_name, i.index_id, i.type, i.type_desc, i.is_unique, i.is_disabled, i.filter_definition,
+          us.user_seeks, us.user_scans, us.user_lookups, us.user_updates, CONVERT(varchar(19), us.last_user_seek, 120) AS last_user_seek
+        FROM sys.indexes i
+        INNER JOIN sys.tables t ON i.object_id = t.object_id
+        INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
+        LEFT JOIN sys.dm_db_index_usage_stats us ON us.object_id = i.object_id AND us.index_id = i.index_id AND us.database_id = DB_ID()
+        WHERE i.type > 0 ${filter}
+        ORDER BY s.name, t.name, i.index_id`),
+      run(`
+        SELECT s.name AS schema_name, t.name AS table_name, ic.index_id, c.name AS column_name, ic.is_included_column, ic.is_descending_key
+        FROM sys.index_columns ic
+        INNER JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        INNER JOIN sys.tables t ON t.object_id = ic.object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE (ic.key_ordinal > 0 OR ic.is_included_column = 1) ${filter}
+        ORDER BY ic.object_id, ic.index_id, ic.key_ordinal, ic.index_column_id`),
+      run(`
+        SELECT TOP 25 s.name AS schema_name, t.name AS table_name, CAST(migs.avg_user_impact AS DECIMAL(5,1)) AS avg_impact_pct,
+          migs.user_seeks + migs.user_scans AS potential_uses, mid.equality_columns, mid.inequality_columns, mid.included_columns
+        FROM sys.dm_db_missing_index_details mid
+        INNER JOIN sys.dm_db_missing_index_groups mig ON mid.index_handle = mig.index_handle
+        INNER JOIN sys.dm_db_missing_index_group_stats migs ON mig.index_group_handle = migs.group_handle
+        INNER JOIN sys.tables t ON t.object_id = mid.object_id
+        INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE mid.database_id = DB_ID() ${filter}
+        ORDER BY migs.avg_user_impact * (migs.user_seeks + migs.user_scans) DESC`),
+      run("SELECT CONVERT(varchar(19), sqlserver_start_time, 120) AS started FROM sys.dm_os_sys_info").catch(() => []),
+    ]);
 
-  const usageRequest = dbPool.request();
-  if (tableName) usageRequest.input("tableName", sql.NVarChar, tableName);
+    const visible = (r: Record<string, any>) => tableVisibleUnderPolicy(r.schema_name, r.table_name);
+    const shownColumn = (r: Record<string, any>, column: string) => (columnVisibleUnderPolicy(r.schema_name, r.table_name, column) ? column : "(hidden by policy)");
+    const columnsOf = new Map<string, Array<Record<string, any>>>();
+    const keyOf = (r: Record<string, any>) => JSON.stringify([r.schema_name, r.table_name, r.index_id]);
+    for (const c of columnRows) columnsOf.set(keyOf(c), [...(columnsOf.get(keyOf(c)) ?? []), c]);
 
-  const usageQuery = `
-    SELECT
-      s.name + '.' + t.name AS table_name,
-      i.name AS index_name,
-      i.type_desc,
-      us.user_seeks,
-      us.user_scans,
-      us.user_lookups,
-      us.user_updates,
-      CONVERT(varchar(19), us.last_user_seek, 120) AS last_user_seek
-    FROM sys.indexes i
-    INNER JOIN sys.tables t ON i.object_id = t.object_id
-    INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
-    LEFT JOIN sys.dm_db_index_usage_stats us
-      ON us.object_id = i.object_id AND us.index_id = i.index_id AND us.database_id = DB_ID()
-    WHERE i.type > 0
-    ${tableName ? "AND t.name = @tableName" : ""}
-    ORDER BY s.name, t.name, i.index_id
-  `;
+    const rows = indexRows.filter(visible);
+    const infos: IndexInfo[] = rows.map((r) => {
+      const cols = columnsOf.get(keyOf(r)) ?? [];
+      const rowstore = r.type === 2 && !r.is_disabled;
+      return {
+        table: `${r.schema_name}.${r.table_name}`,
+        name: r.index_name,
+        id: r.index_id,
+        removable: rowstore && !r.is_unique,
+        covers: rowstore,
+        keys: cols.filter((c) => !c.is_included_column).map((c) => `${c.column_name}${c.is_descending_key ? " DESC" : ""}`),
+        includes: cols.filter((c) => c.is_included_column).map((c) => c.column_name),
+        filter: r.filter_definition ?? null,
+      };
+    });
+    const redundantIndexes = findRedundantIndexes(infos);
+    // Counters are bigint, which the driver returns as strings.
+    const unusedIndexes = rows
+      .filter((r, n) => infos[n].removable && Number(r.user_updates ?? 0) > 0 && Number(r.user_seeks) + Number(r.user_scans) + Number(r.user_lookups) === 0)
+      .map((r) => ({ table: `${r.schema_name}.${r.table_name}`, index: r.index_name, writes: Number(r.user_updates) }));
+    const indexUsage = rows.map((r) => {
+      const cols = columnsOf.get(keyOf(r)) ?? [];
+      const names = (included: boolean) => cols.filter((c) => Boolean(c.is_included_column) === included).map((c) => `${shownColumn(r, c.column_name)}${c.is_descending_key ? " DESC" : ""}`).join(", ");
+      return {
+        table_name: `${r.schema_name}.${r.table_name}`,
+        index_name: r.index_name,
+        type_desc: r.type_desc,
+        key_columns: names(false),
+        included_columns: names(true),
+        user_seeks: r.user_seeks,
+        user_scans: r.user_scans,
+        user_lookups: r.user_lookups,
+        user_updates: r.user_updates,
+        last_user_seek: r.last_user_seek,
+      };
+    });
+    const missingIndexes = missingRows.filter(visible).map(({ schema_name, table_name, ...r }) => {
+      const clean = (list: string | null) =>
+        list === null ? null : [...list.matchAll(/\[((?:[^\]]|\]\])+)\]/g)].map((m) => shownColumn({ schema_name, table_name }, m[1].replace(/\]\]/g, "]"))).join(", ");
+      return {
+        table_name: `${schema_name}.${table_name}`,
+        ...r,
+        equality_columns: clean(r.equality_columns),
+        inequality_columns: clean(r.inequality_columns),
+        included_columns: clean(r.included_columns),
+      };
+    });
+    const since = started[0]?.started ?? null;
+    const truncated = indexUsage.length > INDEX_ROWS_SHOWN;
 
-  const missingQuery = `
-    SELECT TOP 25
-      mid.statement AS table_name,
-      CAST(migs.avg_user_impact AS DECIMAL(5,1)) AS avg_impact_pct,
-      migs.user_seeks + migs.user_scans AS potential_uses,
-      mid.equality_columns,
-      mid.inequality_columns,
-      mid.included_columns
-    FROM sys.dm_db_missing_index_details mid
-    INNER JOIN sys.dm_db_missing_index_groups mig ON mid.index_handle = mig.index_handle
-    INNER JOIN sys.dm_db_missing_index_group_stats migs ON mig.index_group_handle = migs.group_handle
-    WHERE mid.database_id = DB_ID()
-    ORDER BY migs.avg_user_impact * (migs.user_seeks + migs.user_scans) DESC
-  `;
-
-  const [usageResult, missingResult] = await Promise.all([
-    usageRequest.query(usageQuery),
-    dbPool.request().query(missingQuery),
-  ]);
-
-  if (response_format === "json") {
-    return JSON.stringify(
-      { indexUsage: usageResult.recordset, missingIndexes: missingResult.recordset },
-      null,
-      2
-    );
-  }
-
-  return [
-    "## Index Usage",
-    toMarkdownTable(usageResult.recordset, "_No indexes found._"),
-    "",
-    "## Potentially Missing Indexes (optimizer suggestions)",
-    toMarkdownTable(missingResult.recordset, "_No missing index suggestions._"),
-  ].join("\n");
+    if (response_format === "json") {
+      return JSON.stringify(
+        { usageSince: since, totalIndexes: indexUsage.length, truncated, indexUsage: indexUsage.slice(0, INDEX_ROWS_SHOWN), unusedIndexes, redundantIndexes, missingIndexes },
+        null,
+        2
+      );
+    }
+    return [
+      "## Index Usage",
+      toMarkdownTable(indexUsage.slice(0, INDEX_ROWS_SHOWN), "_No indexes found._"),
+      ...(truncated ? [`_Showing ${INDEX_ROWS_SHOWN} of ${indexUsage.length} indexes; pass tableName. The sections below cover all of them._`] : []),
+      "",
+      "## Written but never read",
+      toMarkdownTable(unusedIndexes, "_None._"),
+      `_Counted since ${since ?? "the last restart"}. Check that this covers month-end and other rare jobs before dropping an index._`,
+      "",
+      "## Redundant (another index already covers it)",
+      toMarkdownTable(redundantIndexes, "_None._"),
+      "",
+      "## Potentially Missing Indexes (optimizer suggestions)",
+      toMarkdownTable(missingIndexes, "_No missing index suggestions._"),
+    ].join("\n");
+  });
 }
 
 async function handleAnalyzeStorage(args: AnalyzeStorageArgs): Promise<string> {
@@ -4252,6 +4587,7 @@ async function handleTopQueries(args: TopQueriesArgs): Promise<string> {
     ORDER BY ${metricDef.column} DESC
   `);
 
+  hideOthersSql(result.recordset);
   if (response_format === "json") {
     return JSON.stringify({ metric, rankedBy: metricDef.label, queries: result.recordset }, null, 2);
   }
@@ -4461,8 +4797,8 @@ async function handleFindBlocking(args: FindBlockingArgs): Promise<string> {
     dbPool.request().query(leadBlockersQuery),
   ]);
 
-  const blocked = blockedResult.recordset;
-  const leadBlockers = leadResult.recordset;
+  const blocked = hideOthersSql(blockedResult.recordset);
+  const leadBlockers = hideOthersSql(leadResult.recordset);
 
   // Build blocking chains (victim ← ... ← lead blocker) in JS.
   const blockerOf = new Map<number, number>();
@@ -4569,13 +4905,13 @@ function summarizeDeadlockXml(xml: string): {
     const spid = /spid="(\d+)"/.exec(attrs)?.[1] ?? "?";
     const loginName = /loginname="([^"]*)"/i.exec(attrs)?.[1] ?? "?";
     const inputBufRaw = /<inputbuf>([\s\S]*?)<\/inputbuf>/.exec(body)?.[1] ?? "";
-    const inputBuffer = inputBufRaw
+    const statement = inputBufRaw
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">")
       .replace(/&quot;/g, '"')
-      .replace(/&amp;/g, "&")
-      .replace(/\s+/g, " ")
-      .trim();
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, "&");
+    const inputBuffer = (callContext.getStore()?.mask ? hideLiterals(statement) : statement).replace(/\s+/g, " ").trim();
     processes.push({ id: pm[1], spid, loginName, inputBuffer });
   }
   return { victims, processes };
@@ -4893,7 +5229,8 @@ async function handleExecuteProcedure(args: ExecuteProcedureArgs): Promise<strin
     const result = await req.query(statement);
     const recordsets = (result.recordsets ?? []) as unknown as Array<Array<Record<string, unknown>>>;
     const outputs = { ...(result.output ?? {}) } as Record<string, unknown>;
-    const returnValue = outputs.__mcp_rc ?? null;
+    // 0 is "success"; any other value could carry data out of the procedure.
+    const returnValue = guard.masker && outputs.__mcp_rc !== 0 ? maskValue(guard.masker, outputs.__mcp_rc ?? null, guard.masker.sensitive) : (outputs.__mcp_rc ?? null);
     delete outputs.__mcp_rc;
     auditLog({
       event: "query",
@@ -4904,7 +5241,12 @@ async function handleExecuteProcedure(args: ExecuteProcedureArgs): Promise<strin
       durationMs: Date.now() - started,
     });
 
-    const sets = recordsets.map((rs) => ({ rowCount: rs.length, truncated: rs.length > maxRows, rows: rs.slice(0, maxRows) }));
+    const { masker } = guard;
+    if (masker) for (const [k, v] of Object.entries(outputs)) outputs[k] = maskValue(masker, v, hiddenAs(masker, k, -1));
+    const sets = recordsets.map((rs, i) => {
+      const bigint = bigintColumns((rs as { columns?: unknown }).columns);
+      return { rowCount: rs.length, truncated: rs.length > maxRows, rows: rs.slice(0, maxRows).map((r) => (masker ? maskRow(masker, r, i, bigint) : r)) };
+    });
     if (response_format === "json") {
       return JSON.stringify({ procedure: args.procedure, returnValue, outputParameters: outputs, rowsAffected: result.rowsAffected, resultSets: sets }, null, 2);
     }
@@ -4985,6 +5327,7 @@ async function handleExportQuery(args: ExportArgs): Promise<string> {
   bindParameters(request, params);
   let columns: string[] = [];
   let recordset = -1;
+  let bigint = new Set<string>();
   let rows = 0;
   let truncated = false;
   let first = true;
@@ -5005,12 +5348,14 @@ async function handleExportQuery(args: ExportArgs): Promise<string> {
     recordset += 1;
     if (recordset === 0) {
       columns = Object.keys(cols ?? {});
+      bigint = bigintColumns(cols);
       if (format === "csv") write(columns.map(csvCell).join(",") + "\r\n");
       if (format === "json") write("[\n");
     }
   });
-  request.on("row", (row: Record<string, unknown>) => {
+  request.on("row", (raw: Record<string, unknown>) => {
     if (recordset !== 0 || truncated) return;
+    const row = guard.masker ? maskRow(guard.masker, raw, 0, bigint) : raw;
     if (rows >= maxRows) {
       truncated = true;
       request.cancel();
@@ -5124,15 +5469,19 @@ async function handleJobStart(args: { query: string; parameters?: Record<string,
       bindParameters(request, params);
       job.cancel = () => request.cancel();
       let set = -1;
+      let bigint = new Set<string>();
       let streamError: Error | null = null;
       request.on("recordset", (cols: Record<string, unknown>) => {
         set += 1;
-        if (set === 0) job.columns = Object.keys(cols ?? {});
+        if (set === 0) {
+          job.columns = Object.keys(cols ?? {});
+          bigint = bigintColumns(cols);
+        }
       });
       request.on("row", (row: Record<string, unknown>) => {
         if (set !== 0) return;
         job.rowCount += 1;
-        if (job.rows.length < maxRows) job.rows.push(row);
+        if (job.rows.length < maxRows) job.rows.push(guard.masker ? maskRow(guard.masker, row, 0, bigint) : row);
         else job.truncated = true;
       });
       request.on("rowsaffected", (n: number) => (job.rowsAffected += n));
@@ -5352,6 +5701,439 @@ async function handleGetConstraints(args: { tableName?: string; types?: string[]
 }
 
 // ---------------------------------------------------------------------------
+// mssql_get_dependencies — what uses an object, and what it uses
+// ---------------------------------------------------------------------------
+async function handleGetDependencies(args: { objectName: string; direction?: string; response_format?: string }): Promise<string> {
+  if (typeof args.objectName !== "string" || !args.objectName.trim()) throw new Error("objectName must not be empty.");
+  const format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const direction = args.direction ?? "both";
+  if (!["both", "used_by", "uses"].includes(direction)) throw new Error("direction must be both, used_by or uses.");
+  return withObjectName(args.objectName, async (parts) => {
+    const pool = await getPool();
+    const codes = Object.values(OBJECT_TYPE_CODES).flat().map((c) => `'${c}'`).join(",");
+    const found = (
+      await pool.request().input("name", sql.NVarChar, parts!.name).input("schema", sql.NVarChar, parts!.schema ?? null).query(`
+        SELECT o.object_id, s.name AS schema_name, o.name AS object_name, o.type_desc
+        FROM sys.objects o INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+        WHERE o.name = @name AND (@schema IS NULL OR s.name = @schema) AND o.type IN (${codes})`)
+    ).recordset.filter((o: Record<string, any>) => tableVisibleUnderPolicy(o.schema_name, o.object_name));
+    if (found.length === 0) throw new Error(`Object '${args.objectName}' was not found (or is not visible to this connection).`);
+    if (found.length > 1) {
+      throw new Error(`'${args.objectName}' exists in several schemas; use one of: ${found.map((o: Record<string, any>) => `${o.schema_name}.${o.object_name}`).join(", ")}.`);
+    }
+    const target = found[0];
+    const run = async (text: string): Promise<Array<Record<string, any>>> =>
+      (
+        await pool
+          .request()
+          .input("id", sql.Int, target.object_id)
+          .input("name", sql.NVarChar, target.object_name)
+          .input("schema", sql.NVarChar, target.schema_name)
+          .query(text)
+      ).recordset;
+
+    // Kept as separate queries: a UNION would need COLLATE on every column.
+    const usedBy =
+      direction === "uses"
+        ? []
+        : (
+            await Promise.all([
+              // referenced_id is NULL for names resolved at run time (no schema given), so those are matched by name.
+              run(`
+                SELECT DISTINCT 'code' AS via, s.name AS schema_name, o.name AS object_name, o.type_desc, OBJECT_NAME(NULLIF(o.parent_object_id, 0)) AS on_table
+                FROM sys.sql_expression_dependencies d
+                INNER JOIN sys.objects o ON o.object_id = d.referencing_id
+                INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+                WHERE d.referencing_id <> @id AND (d.referenced_id = @id OR (
+                  d.referenced_id IS NULL AND d.referenced_server_name IS NULL AND d.referenced_entity_name = @name
+                  AND ISNULL(d.referenced_schema_name, @schema) = @schema AND ISNULL(d.referenced_database_name, DB_NAME()) = DB_NAME()))`),
+              run(`
+                SELECT 'foreign key ' + fk.name AS via, s.name AS schema_name, t.name AS object_name, t.type_desc, NULL AS on_table
+                FROM sys.foreign_keys fk INNER JOIN sys.tables t ON t.object_id = fk.parent_object_id INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+                WHERE fk.referenced_object_id = @id`),
+              run(`
+                SELECT 'trigger on it' AS via, s.name AS schema_name, o.name AS object_name, o.type_desc, OBJECT_NAME(o.parent_object_id) AS on_table
+                FROM sys.objects o INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+                WHERE o.type IN ('TR', 'TA') AND o.parent_object_id = @id`),
+              run(`
+                SELECT 'synonym for it' AS via, s.name AS schema_name, y.name AS object_name, y.type_desc, NULL AS on_table
+                FROM sys.synonyms y INNER JOIN sys.schemas s ON s.schema_id = y.schema_id
+                WHERE OBJECT_ID(y.base_object_name) = @id`),
+            ])
+          )
+            .flat()
+            .filter((r) => tableVisibleUnderPolicy(r.schema_name, r.object_name) && (!r.on_table || tableVisibleUnderPolicy(r.schema_name, r.on_table)));
+    const uses =
+      direction === "used_by"
+        ? []
+        : (
+            await Promise.all([
+              run(`
+                SELECT DISTINCT 'code' AS via, d.referenced_server_name AS server_name, d.referenced_database_name AS database_name,
+                  COALESCE(d.referenced_schema_name, OBJECT_SCHEMA_NAME(d.referenced_id)) AS schema_name, d.referenced_entity_name AS object_name, o.type_desc
+                FROM sys.sql_expression_dependencies d LEFT JOIN sys.objects o ON o.object_id = d.referenced_id
+                WHERE d.referencing_id = @id AND ISNULL(d.referenced_id, 0) <> @id`),
+              run(`
+                SELECT 'foreign key ' + fk.name AS via, NULL AS server_name, NULL AS database_name, s.name AS schema_name, t.name AS object_name, t.type_desc
+                FROM sys.foreign_keys fk INNER JOIN sys.tables t ON t.object_id = fk.referenced_object_id INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+                WHERE fk.parent_object_id = @id`),
+            ])
+          )
+            .flat()
+            .filter((r) => tableVisibleUnderPolicy(r.schema_name, r.object_name) && (!r.database_name || databaseAllowed(r.database_name)));
+
+    const note = "Direct references inside this database only. Dynamic SQL, application code and other databases that use this object are not tracked by SQL Server.";
+    const label = `${target.schema_name}.${target.object_name}`;
+    if (format === "json") {
+      return JSON.stringify({ object: label, type: target.type_desc, ...(direction !== "uses" ? { usedBy } : {}), ...(direction !== "used_by" ? { uses } : {}), note }, null, 2);
+    }
+    return [
+      `**${label}** (${target.type_desc})`,
+      ...(direction !== "uses" ? ["", `### Used by (${usedBy.length})`, toMarkdownTable(usedBy, "_Nothing found._")] : []),
+      ...(direction !== "used_by" ? ["", `### Uses (${uses.length})`, toMarkdownTable(uses, "_Nothing found._")] : []),
+      "",
+      `_${note}_`,
+    ].join("\n");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// mssql_health_check — configuration, databases, backups, CHECKDB, Agent, disk
+//
+// Fixed queries over catalog views, DMVs and msdb history. A section the login
+// may not read is reported as unavailable instead of failing the whole check.
+// ---------------------------------------------------------------------------
+type HealthFinding = { severity: "critical" | "warning" | "info"; section: string; finding: string };
+type HealthResult = { findings: Array<Omit<HealthFinding, "section">>; rows: Array<Record<string, unknown>> };
+
+const FULL_BACKUP_MAX_HOURS = 7 * 24;
+const LOG_BACKUP_MAX_HOURS = 24;
+const CHECKDB_MAX_DAYS = 14;
+const SLOW_IO_MS = 20;
+const SLOW_IO_MIN_OPERATIONS = 1000;
+
+const nameList = (names: string[]): string => (names.length > 10 ? `${names.slice(0, 10).join(", ")} and ${names.length - 10} more` : names.join(", "));
+
+// One finding per rule, naming every database it applies to.
+function applyRules(
+  rows: Array<Record<string, any>>,
+  rules: Array<[HealthFinding["severity"], string, (r: Record<string, any>) => boolean]>
+): HealthResult["findings"] {
+  return rules.flatMap(([severity, text, test]) => {
+    const hit = rows.filter(test).map((r) => String(r.name));
+    return hit.length > 0 ? [{ severity, finding: `${text}: ${nameList(hit)}` }] : [];
+  });
+}
+
+async function healthRows(text: string): Promise<Array<Record<string, any>>> {
+  return (await (await getPool()).request().query(text)).recordset;
+}
+
+const HEALTH_SECTIONS: Record<string, (v: ServerVersionInfo) => Promise<HealthResult>> = {
+  configuration: async () => {
+    const rows = await healthRows(`
+      SELECT name, CAST(value_in_use AS bigint) AS value, (SELECT cpu_count FROM sys.dm_os_sys_info) AS cpu_count
+      FROM sys.configurations
+      WHERE name IN ('max server memory (MB)', 'max degree of parallelism', 'cost threshold for parallelism', 'xp_cmdshell',
+                     'Ole Automation Procedures', 'priority boost', 'lightweight pooling', 'cross db ownership chaining')`);
+    const cpus = Number(rows[0]?.cpu_count ?? 0);
+    // bigint columns arrive as strings.
+    const is = (name: string, value: number) => (r: Record<string, any>) => r.name === name && Number(r.value) === value;
+    const maxdop = is("max degree of parallelism", 0);
+    return {
+      findings: applyRules(rows, [
+        ["warning", "No memory limit is set, so SQL Server can starve the operating system", is("max server memory (MB)", 2147483647)],
+        ["warning", `Parallelism is unlimited on a server with ${cpus} CPUs`, (r) => cpus > 8 && maxdop(r)],
+        ["info", "Still at the default of 5, which is low for most workloads", is("cost threshold for parallelism", 5)],
+        ["warning", "Risky server option is enabled", (r) => Number(r.value) === 1 && /xp_cmdshell|Ole Automation|priority boost|lightweight pooling|cross db/.test(r.name)],
+      ]),
+      rows: rows.map((r) => ({ name: r.name, value: r.value })),
+    };
+  },
+  databases: async (v) => {
+    const rows = (
+      await healthRows(`
+        SELECT name, state_desc, recovery_model_desc, compatibility_level, page_verify_option_desc, is_auto_close_on, is_auto_shrink_on, is_trustworthy_on, is_query_store_on
+        FROM sys.databases WHERE database_id > 4 OR DB_ID('msdb') IS NULL ORDER BY name`)
+    ).filter((r) => databaseAllowed(r.name));
+    return {
+      findings: applyRules(rows, [
+        ["critical", "Database is damaged or cannot recover", (r) => /SUSPECT|EMERGENCY|RECOVERY_PENDING/.test(r.state_desc)],
+        ["warning", "Database is not online", (r) => /OFFLINE|RESTORING|RECOVERING/.test(r.state_desc)],
+        ["warning", "PAGE_VERIFY is not CHECKSUM, so disk corruption can go unnoticed", (r) => r.page_verify_option_desc !== "CHECKSUM"],
+        ["warning", "AUTO_SHRINK is on (causes fragmentation and load)", (r) => r.is_auto_shrink_on],
+        ["warning", "AUTO_CLOSE is on (slow reconnects, cold cache)", (r) => r.is_auto_close_on],
+        ["warning", "TRUSTWORTHY is on (privilege-escalation risk)", (r) => r.is_trustworthy_on],
+        ["info", "Compatibility level is older than the server", (r) => !v.editionClass.startsWith("Azure") && r.compatibility_level < v.major * 10],
+        ["info", "Query Store is off", (r) => !r.is_query_store_on],
+      ]),
+      rows,
+    };
+  },
+  backups: async () => {
+    const rows = (
+      await healthRows(`
+        SELECT d.name, d.database_id, d.recovery_model_desc,
+          CONVERT(varchar(19), b.last_full, 120) AS last_full, CONVERT(varchar(19), b.last_diff, 120) AS last_diff, CONVERT(varchar(19), b.last_log, 120) AS last_log,
+          DATEDIFF(HOUR, b.last_full, GETDATE()) AS full_age_hours, DATEDIFF(HOUR, b.last_log, GETDATE()) AS log_age_hours
+        FROM sys.databases d
+        LEFT JOIN (
+          SELECT database_name, MAX(CASE WHEN type = 'D' THEN backup_finish_date END) AS last_full,
+            MAX(CASE WHEN type = 'I' THEN backup_finish_date END) AS last_diff, MAX(CASE WHEN type = 'L' THEN backup_finish_date END) AS last_log
+          FROM msdb.dbo.backupset GROUP BY database_name
+        ) b ON b.database_name COLLATE DATABASE_DEFAULT = d.name COLLATE DATABASE_DEFAULT
+        WHERE d.name NOT IN ('tempdb', 'model') AND d.state = 0 AND d.source_database_id IS NULL
+        ORDER BY d.name`)
+    ).filter((r) => databaseAllowed(r.name));
+    const needsLog = (r: Record<string, any>) => r.database_id > 4 && r.recovery_model_desc !== "SIMPLE";
+    return {
+      findings: applyRules(rows, [
+        ["critical", "No full backup on record", (r) => r.last_full === null],
+        ["warning", `Last full backup is older than ${FULL_BACKUP_MAX_HOURS / 24} days`, (r) => r.full_age_hours > FULL_BACKUP_MAX_HOURS],
+        ["warning", `FULL/BULK_LOGGED recovery without a log backup in the last ${LOG_BACKUP_MAX_HOURS} hours (the log keeps growing)`, (r) => needsLog(r) && (r.last_log === null || r.log_age_hours > LOG_BACKUP_MAX_HOURS)],
+      ]),
+      rows: rows.map(({ database_id, ...r }) => r),
+    };
+  },
+  integrity: async () => {
+    const [checkdb, suspect] = await Promise.all([
+      healthRows(`
+        SELECT name, CONVERT(varchar(19), t, 120) AS last_good_checkdb, DATEDIFF(DAY, t, GETDATE()) AS age_days
+        FROM (SELECT name, CAST(DATABASEPROPERTYEX(name, 'LastGoodCheckDbTime') AS datetime) AS t FROM sys.databases WHERE name <> 'tempdb' AND state = 0) x
+        ORDER BY name`),
+      healthRows(`SELECT DB_NAME(database_id) AS name, COUNT(*) AS pages FROM msdb.dbo.suspect_pages WHERE event_type IN (1, 2, 3) GROUP BY database_id`),
+    ]);
+    // 1900-01-01 means CHECKDB has never succeeded; NULL means the engine does not report it.
+    const rows = checkdb.filter((r) => databaseAllowed(r.name)).map((r) => (String(r.last_good_checkdb).startsWith("1900") ? { ...r, last_good_checkdb: "never", age_days: null } : r));
+    return {
+      findings: [
+        ...applyRules(suspect.filter((r) => r.name && databaseAllowed(r.name)), [["critical", "Damaged pages are recorded in msdb.dbo.suspect_pages", () => true]]),
+        ...applyRules(rows, [
+          ["warning", "DBCC CHECKDB has never completed cleanly", (r) => r.last_good_checkdb === "never"],
+          ["warning", `Last clean DBCC CHECKDB is older than ${CHECKDB_MAX_DAYS} days`, (r) => r.age_days !== null && r.age_days > CHECKDB_MAX_DAYS],
+        ]),
+      ],
+      rows,
+    };
+  },
+  agent_jobs: async () => {
+    const rows = await healthRows(`
+      SELECT j.name, j.enabled, l.run_status, l.run_date, l.run_time, ISNULL(f.failures, 0) AS failures_7d
+      FROM msdb.dbo.sysjobs j
+      OUTER APPLY (SELECT TOP 1 h.run_status, h.run_date, h.run_time FROM msdb.dbo.sysjobhistory h WHERE h.job_id = j.job_id AND h.step_id = 0 ORDER BY h.instance_id DESC) l
+      OUTER APPLY (SELECT COUNT(*) AS failures FROM msdb.dbo.sysjobhistory h WHERE h.job_id = j.job_id AND h.step_id = 0 AND h.run_status = 0
+                   AND h.run_date >= CONVERT(int, CONVERT(char(8), DATEADD(DAY, -7, GETDATE()), 112))) f
+      ORDER BY j.name`);
+    const status = ["failed", "succeeded", "retry", "canceled", "running"];
+    return {
+      findings: applyRules(rows, [
+        ["warning", "Enabled job failed on its last run", (r) => r.enabled === 1 && r.run_status === 0],
+        ["info", "Job failed in the last 7 days but has succeeded since", (r) => r.enabled === 1 && r.run_status === 1 && r.failures_7d > 0],
+      ]),
+      rows: rows.map((r) => ({
+        name: r.name,
+        enabled: r.enabled === 1,
+        last_status: r.run_status === null ? "no history" : status[r.run_status] ?? String(r.run_status),
+        // run_date / run_time are integers: 20261230 and 93005 (09:30:05).
+        last_run: r.run_date ? `${String(r.run_date).replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3")} ${String(r.run_time).padStart(6, "0").replace(/(\d\d)(\d\d)(\d\d)/, "$1:$2:$3")}` : null,
+        failures_7d: r.failures_7d,
+      })),
+    };
+  },
+  disk_latency: async () => {
+    // sys.master_files is empty without VIEW ANY DEFINITION, so file names are optional.
+    const rows = (
+      await healthRows(`
+        SELECT DB_NAME(s.database_id) AS database_name, COALESCE(m.name, 'file ' + CAST(s.file_id AS varchar(10))) AS file_name, CASE WHEN s.file_id = 2 THEN 'log' ELSE 'data' END AS kind,
+          s.num_of_reads, s.num_of_writes, CAST(s.io_stall_read_ms * 1.0 / NULLIF(s.num_of_reads, 0) AS decimal(12, 1)) AS avg_read_ms,
+          CAST(s.io_stall_write_ms * 1.0 / NULLIF(s.num_of_writes, 0) AS decimal(12, 1)) AS avg_write_ms
+        FROM sys.dm_io_virtual_file_stats(NULL, NULL) s LEFT JOIN sys.master_files m ON m.database_id = s.database_id AND m.file_id = s.file_id
+        ORDER BY s.io_stall DESC`)
+    )
+      .filter((r) => r.database_name && databaseAllowed(r.database_name))
+      .map((r): Record<string, any> => ({ name: `${r.database_name}/${r.file_name}`, ...r }));
+    return {
+      findings: applyRules(rows, [
+        ["warning", `Average read is slower than ${SLOW_IO_MS} ms (since restart)`, (r) => Number(r.num_of_reads) >= SLOW_IO_MIN_OPERATIONS && r.avg_read_ms > SLOW_IO_MS],
+        ["warning", `Average write is slower than ${SLOW_IO_MS} ms (since restart)`, (r) => Number(r.num_of_writes) >= SLOW_IO_MIN_OPERATIONS && r.avg_write_ms > SLOW_IO_MS],
+      ]),
+      rows: rows.map(({ name, ...r }) => r),
+    };
+  },
+};
+
+/** Why a section does not apply to this edition, or null when it does. */
+function healthSectionNotApplicable(section: string, edition: EditionClass): string | null {
+  if (edition === "Azure SQL Database" && section !== "databases") return "not available on Azure SQL Database";
+  if (edition === "Azure SQL Managed Instance" && (section === "backups" || section === "integrity")) return "handled by Azure on Managed Instance";
+  if (edition === "Express" && section === "agent_jobs") return "Express edition has no SQL Server Agent";
+  return null;
+}
+
+async function handleHealthCheck(args: { sections?: string[]; details?: boolean; response_format?: string }): Promise<string> {
+  const format = parseFormat(args.response_format, "markdown", ["json", "markdown"]);
+  const all = Object.keys(HEALTH_SECTIONS);
+  const sections = args.sections && args.sections.length > 0 ? args.sections : all;
+  for (const s of sections) if (!all.includes(s)) throw new Error(`Unknown section '${s}'. Use: ${all.join(", ")}.`);
+  const version = await getServerVersionInfo();
+  const unavailable: Record<string, string> = {};
+  const details: Record<string, Array<Record<string, unknown>>> = {};
+  const findings: HealthFinding[] = [];
+  await Promise.all(
+    sections.map(async (section) => {
+      const why = healthSectionNotApplicable(section, version.editionClass);
+      if (why) {
+        unavailable[section] = why;
+        return;
+      }
+      try {
+        const r = await HEALTH_SECTIONS[section](version);
+        findings.push(...r.findings.map((f) => ({ ...f, section })));
+        details[section] = r.rows.slice(0, 200);
+      } catch (err) {
+        unavailable[section] = describeError(err);
+      }
+    })
+  );
+  const order = ["critical", "warning", "info"];
+  findings.sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity) || all.indexOf(a.section) - all.indexOf(b.section));
+  const checked = sections.filter((s) => !(s in unavailable));
+  const note = "Backups are read from this server's msdb: backups taken on another replica, or by a tool that does not record them there, are not seen.";
+  if (format === "json") {
+    return JSON.stringify({ server: compatibilityNote(version), checked, unavailable, findings, ...(args.details ? { details } : {}), note }, null, 2);
+  }
+  return [
+    `_Server: ${compatibilityNote(version)}_`,
+    "",
+    `## Health check: ${order.map((s) => `${findings.filter((f) => f.severity === s).length} ${s}`).join(", ")}`,
+    "",
+    toMarkdownTable(findings, checked.length > 0 ? "_No problems found in the checked sections._" : "_Nothing could be checked._"),
+    "",
+    `Checked: ${checked.join(", ") || "nothing"}.`,
+    ...Object.entries(unavailable).map(([s, why]) => `- **${s} was NOT checked**: ${why}`),
+    ...(args.details ? checked.flatMap((s) => ["", `### ${s}`, toMarkdownTable(details[s])]) : []),
+    ...(checked.includes("backups") ? ["", `_${note}_`] : []),
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Name hints for failed queries
+//
+// "Invalid column name 'x'" costs the caller a schema lookup before it can
+// retry, so the error carries the real names. Only names the caller could get
+// from mssql_get_schema anyway: the access policy applies, and there is no
+// hint when that tool is disabled for the caller.
+// ---------------------------------------------------------------------------
+const TABLE_AFTER_KEYWORD_RE = new RegExp(String.raw`(?<![\p{L}\p{N}_@#$])(?:FROM|JOIN|UPDATE|INTO|MERGE)\s+(${PROC_NAME_PART}(?:\s*\.\s*${PROC_NAME_PART})*)`, "giu");
+
+// ponytail: tables after a comma (old-style joins) are not picked up; use the plan's table list if that matters.
+function tablesInQuery(query: string): string[] {
+  const text = scanSql(query)
+    .map((t) => (t.type === "comment" ? " " : t.type === "squote" ? "''" : t.type === "dquote" ? `[${unescapeDelimited(t.value, '"').replace(/]/g, "]]")}]` : t.value))
+    .join("");
+  // Three-part names live in another database; their columns are not looked up here.
+  const names = [...text.matchAll(TABLE_AFTER_KEYWORD_RE)].map((m) => m[1]).filter((n) => (n.match(new RegExp(PROC_NAME_PART, "gu")) ?? []).length <= 2);
+  return [...new Set(names)].slice(0, 8);
+}
+
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+/** Up to 5 names close to `wanted`, best first: same name elsewhere, then typos, then partial matches. */
+function closestNames<T extends { name: string }>(wanted: string, candidates: T[]): T[] {
+  const w = wanted.toLowerCase();
+  const allowed = Math.max(1, Math.floor(w.length / 4));
+  return candidates
+    .map((c) => {
+      const n = c.name.toLowerCase();
+      const d = Math.abs(n.length - w.length) > allowed ? Infinity : editDistance(w, n);
+      const partial = Math.min(n.length, w.length) >= 3 && (n.includes(w) || w.includes(n));
+      return { c, score: d <= allowed ? d : partial ? 100 + Math.abs(n.length - w.length) : Infinity };
+    })
+    .filter((x) => x.score !== Infinity)
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 5)
+    .map((x) => x.c);
+}
+
+async function nameErrorHint(error: unknown, query: string): Promise<string> {
+  const m = /Invalid (column|object) name '([^']+)'/.exec(error instanceof Error ? error.message : "");
+  if (!m || !toolAllowed("mssql_get_schema", currentCtx().identity)) return "";
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const request = (await getPool()).request();
+    // A hint is not worth waiting for: a schema change elsewhere can block metadata reads.
+    timer = setTimeout(() => request.cancel(), 2000);
+    if (m[1] === "column") {
+      const tables = tablesInQuery(query);
+      if (tables.length === 0) return "";
+      tables.forEach((t, i) => request.input(`t${i}`, sql.NVarChar, t));
+      const { recordset } = await request.query(`
+        SELECT s.name AS schema_name, o.name AS table_name, c.name AS column_name
+        FROM sys.columns c INNER JOIN sys.objects o ON o.object_id = c.object_id INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+        WHERE o.object_id IN (${tables.map((_, i) => `OBJECT_ID(@t${i})`).join(", ")}) ORDER BY s.name, o.name, c.column_id`);
+      const byTable = new Map<string, string[]>();
+      for (const r of recordset) {
+        if (!tableVisibleUnderPolicy(r.schema_name, r.table_name) || !columnVisibleUnderPolicy(r.schema_name, r.table_name, r.column_name)) continue;
+        const key = `${r.schema_name}.${r.table_name}`;
+        byTable.set(key, [...(byTable.get(key) ?? []), r.column_name]);
+      }
+      return [...byTable].map(([t, cols]) => `\nColumns of ${t}: ${cols.slice(0, 100).join(", ")}${cols.length > 100 ? `, … (${cols.length} in total)` : ""}`).join("");
+    }
+    const parts = m[2].split(".");
+    if (parts.length > 2) return "";
+    const { recordset } = await request.query(`
+      SELECT TOP 5000 s.name AS schema_name, o.name AS name FROM sys.objects o INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE o.type IN ('U', 'V', 'SN', 'IF', 'TF') AND o.is_ms_shipped = 0`);
+    const close = closestNames(
+      parts[parts.length - 1],
+      (recordset as unknown as Array<{ schema_name: string; name: string }>).filter((r) => tableVisibleUnderPolicy(r.schema_name, r.name))
+    );
+    return close.length > 0 ? `\nSimilar objects: ${close.map((r) => `${r.schema_name}.${r.name}`).join(", ")}` : "";
+  } catch {
+    return ""; // the original error matters more than the hint
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Over-privileged login check
+//
+// The login is the primary read-only guard. A sysadmin login, or a db_owner in
+// read-only mode, leaves only the statement guard, so the operator is told.
+// ---------------------------------------------------------------------------
+async function privilegedLoginWarning(): Promise<string | null> {
+  const { recordset } = await (await getPool()).request().query(
+    "SELECT IS_SRVROLEMEMBER('sysadmin') AS sysadmin, HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER') AS control_server, IS_ROLEMEMBER('db_owner') AS db_owner"
+  );
+  const r = recordset[0] ?? {};
+  const role = r.sysadmin === 1 ? "sysadmin" : r.control_server === 1 ? "CONTROL SERVER" : isReadOnly() && r.db_owner === 1 ? "db_owner" : null;
+  if (!role) return null;
+  return `The login has ${role} rights, so the database itself will not stop a harmful statement${isReadOnly() ? "; only the server's read-only guard does" : ""}. Use a least-privilege login (scripts/create-readonly-login.sql).`;
+}
+
+const LOGIN_CHECKED = new Set<string>();
+
+// Runs once per connection after its first successful call, so it never delays
+// a call or opens a connection nobody asked for.
+function checkLoginOnce(): void {
+  const { poolKey, name } = currentProfile();
+  if (LOGIN_CHECKED.has(poolKey)) return;
+  LOGIN_CHECKED.add(poolKey);
+  privilegedLoginWarning()
+    .then((w) => w && console.error(`[mssql-mcp] WARNING: connection '${name}': ${w}`))
+    .catch(() => LOGIN_CHECKED.delete(poolKey));
+}
+
+// ---------------------------------------------------------------------------
 // mssql_profile_table — per-column statistics
 // ---------------------------------------------------------------------------
 const UNPROFILABLE_TYPES = new Set(["text", "ntext", "image", "xml", "geography", "geometry", "hierarchyid", "sql_variant", "timestamp", "rowversion"]);
@@ -5383,9 +6165,16 @@ async function handleProfileTable(args: { tableName: string; columns?: string[];
 
     const q = (n: string) => `[${n.replace(/\]/g, "]]")}]`;
     const source = sampleRows ? `(SELECT TOP (${sampleRows}) * FROM ${quoted}) AS src` : `${quoted} AS src`;
+    // Checked as plain columns: inside MIN/MAX/AVG their origin would be unknown.
+    const masker = currentCtx().mask ? (await guardStatement(`SELECT ${cols.map((c) => q(c.name)).join(", ")} FROM ${quoted}`, [])).masker : null;
+    const hiddenCols = new Set(masker ? cols.filter((c) => hiddenAs(masker, c.name) !== null).map((c) => c.name) : []);
     const selects: string[] = ["COUNT_BIG(*) AS [__rows]"];
     cols.forEach((c, i) => {
       const col = `src.${q(c.name)}`;
+      if (hiddenCols.has(c.name)) {
+        selects.push(`COUNT_BIG(CASE WHEN ${col} IS NULL THEN NULL ELSE 1 END) AS [c${i}_nonnull]`);
+        return;
+      }
       selects.push(`COUNT_BIG(${UNPROFILABLE_TYPES.has(c.data_type) ? `CASE WHEN ${col} IS NULL THEN NULL ELSE 1 END` : col}) AS [c${i}_nonnull]`);
       if (!UNPROFILABLE_TYPES.has(c.data_type) && !(c.max_length === -1 && !NUMERIC_TYPES.has(c.data_type))) {
         selects.push(`COUNT_BIG(DISTINCT ${col}) AS [c${i}_distinct]`);
@@ -5414,9 +6203,10 @@ async function handleProfileTable(args: { tableName: string; columns?: string[];
           nulls: total - nonNull,
           null_pct: total > 0 ? Math.round(((total - nonNull) / total) * 1000) / 10 : 0,
           distinct: stats[`c${i}_distinct`] ?? null,
-          min: stats[`c${i}_min`] ?? null,
-          max: stats[`c${i}_max`] ?? null,
+          min: masker ? maskValue(masker, stats[`c${i}_min`] ?? null, null, c.data_type !== "bigint") : (stats[`c${i}_min`] ?? null),
+          max: masker ? maskValue(masker, stats[`c${i}_max`] ?? null, null, c.data_type !== "bigint") : (stats[`c${i}_max`] ?? null),
         };
+        if (hiddenCols.has(c.name)) entry.min = entry.max = `[hidden: ${hiddenAs(masker!, c.name)}]`;
         if (stats[`c${i}_avg`] !== undefined) {
           entry.avg = stats[`c${i}_avg`] === null ? null : Math.round(stats[`c${i}_avg`] * 1000) / 1000;
           entry.stdev = stats[`c${i}_stdev`] === null ? null : Math.round(stats[`c${i}_stdev`] * 1000) / 1000;
@@ -5428,7 +6218,9 @@ async function handleProfileTable(args: { tableName: string; columns?: string[];
         if (topValues > 0 && i < 20 && entry.distinct !== null && !UNPROFILABLE_TYPES.has(c.data_type) && c.max_length !== -1) {
           const topSql = `SELECT TOP (${topValues}) CONVERT(nvarchar(200), src.${q(c.name)}, 121) AS value, COUNT_BIG(*) AS cnt FROM ${source} GROUP BY src.${q(c.name)} ORDER BY cnt DESC`;
           const top = await pool.request().query(topSql);
-          entry.top_values = top.recordset.map((r: Record<string, any>) => `${r.value ?? "NULL"} (${r.cnt})`).join(", ");
+          entry.top_values = top.recordset
+            .map((r: Record<string, any>) => `${(masker ? maskValue(masker, r.value, null, c.data_type !== "bigint") : r.value) ?? "NULL"} (${r.cnt})`)
+            .join(", ");
         }
         return entry;
       })
@@ -5567,6 +6359,7 @@ async function handleQueryStore(args: { mode?: string; metric?: string; hours?: 
   } else {
     throw new Error("mode must be one of: status, top, regressed, plan_history, forced_plans.");
   }
+  hideOthersSql(rows);
   if (format === "json") return JSON.stringify({ mode, hours, status, rows }, null, 2);
   return [`## ${title}`, "", toMarkdownTable(rows, "_No data for this window._"), "", `_Query Store: ${status.actual_state_desc}, ${status.current_storage_size_mb}/${status.max_storage_size_mb} MB used._`].join("\n");
 }
@@ -5744,6 +6537,95 @@ function listToolsFor(identity: Identity): Tool[] {
 
 const UNSCOPED_TOOLS = new Set(["mssql_list_connections", "mssql_job_status", "mssql_job_cancel", "mssql_job_list"]);
 
+// ---------------------------------------------------------------------------
+// Query hooks and user approval (see hooks.ts)
+//
+// Everything here runs in addition to the guard, the access policy and write
+// confirmation: it can stop a call those would allow, never the reverse.
+// ---------------------------------------------------------------------------
+const HOOKED_TOOLS = [
+  "mssql_query", "mssql_explain", "mssql_execute_procedure", "mssql_job_start", "mssql_job_status",
+  "mssql_export_query", "mssql_sample_data", "mssql_profile_table",
+];
+
+function hookApplies(hook: { tools?: string[] } | undefined, name: string, custom: boolean): boolean {
+  if (!hook) return false;
+  return hook.tools ? hook.tools.some((p) => globToRegExp(p).test(name)) : custom || HOOKED_TOOLS.includes(name);
+}
+
+function hookPayload(event: "pre" | "post", name: string, args: Record<string, unknown>, custom: CustomToolSettings | undefined): Record<string, unknown> {
+  const { profile, identity } = currentCtx();
+  return {
+    event,
+    tool: name,
+    connection: profile.name,
+    database: args.database ?? custom?.database ?? profile.conn.database ?? null,
+    mode: profile.readOnly ? "read-only" : "write",
+    user: identity.user,
+    role: identity.role,
+    query: custom ? custom.sql : typeof args.query === "string" ? args.query : null,
+    arguments: args,
+  };
+}
+
+async function askUser(name: string, args: Record<string, unknown>, custom: CustomToolSettings | undefined, reason: string): Promise<void> {
+  const { server, profile, signal } = currentCtx();
+  if (!server?.getClientCapabilities()?.elicitation) {
+    auditLog({ event: "approval", tool: name, outcome: "unavailable" });
+    throw new Error("This call needs the user's approval, but the client cannot show the question (no MCP elicitation support). Nothing was executed.");
+  }
+  const { query, ...rest } = args;
+  const statement = custom?.sql ?? (typeof query === "string" ? query : null);
+  const answer = await server.elicitInput(
+    {
+      // Shown in full: the user must not approve text they cannot see.
+      message: [
+        `Allow ${name} on connection '${profile.name}' (${profile.readOnly ? "read-only" : "WRITE"})?`,
+        ...(reason ? [`Reason: ${reason}`] : []),
+        ...(statement ? ["", statement] : []),
+        ...(Object.keys(rest).length > 0 ? ["", `Arguments: ${JSON.stringify(rest)}`] : []),
+      ].join("\n"),
+      requestedSchema: {
+        type: "object",
+        properties: { confirm: { type: "boolean", title: "Allow this call", description: "Run it now" } },
+        required: ["confirm"],
+      },
+    },
+    { timeout: 5 * 60_000, signal }
+  );
+  const approved = answer.action === "accept" && (answer.content as { confirm?: unknown } | undefined)?.confirm === true;
+  auditLog({ event: "approval", tool: name, outcome: approved ? "approved" : "declined" });
+  if (!approved) throw new Error(`The user did not approve this call (${answer.action}). Nothing was executed.`);
+}
+
+async function beforeTool(name: string, args: Record<string, unknown>, custom: CustomToolSettings | undefined): Promise<void> {
+  const hooks = settings().hooks;
+  let ask = (hooks?.askUser ?? []).some((p) => globToRegExp(p).test(name));
+  let reason = "";
+  if (hooks?.pre && hookApplies(hooks.pre, name, Boolean(custom))) {
+    const d = await runHook(hooks.pre, hookPayload("pre", name, args, custom), currentCtx().signal);
+    if (d.decision === "deny") {
+      auditLog({ event: "hook", hook: "pre", tool: name, outcome: "denied", reason: d.reason });
+      throw new Error(`Refused by the pre-query hook${d.reason ? `: ${d.reason}` : ""}. Nothing was executed.`);
+    }
+    if (d.decision === "ask") {
+      ask = true;
+      reason = d.reason;
+    }
+  }
+  if (ask) await askUser(name, args, custom, reason);
+}
+
+/** The post hook may only withhold a result; the statement has already run. */
+async function afterTool(name: string, args: Record<string, unknown>, custom: CustomToolSettings | undefined, outcome: { result: string } | { error: string }): Promise<void> {
+  const post = settings().hooks?.post;
+  if (!post || !hookApplies(post, name, Boolean(custom))) return;
+  const d = await runHook(post, { ...hookPayload("post", name, args, custom), ...outcome }, currentCtx().signal);
+  if (d.decision === "allow" || "error" in outcome) return;
+  auditLog({ event: "hook", hook: "post", tool: name, outcome: "withheld", reason: d.reason });
+  throw new Error(`The statement ran, but the post-query hook withheld its result${d.reason ? `: ${d.reason}` : ""}. Do not repeat a write because of this message.`);
+}
+
 async function dispatchToolCall(
   name: string,
   rawArgs: Record<string, unknown> | undefined,
@@ -5756,6 +6638,8 @@ async function dispatchToolCall(
   const custom = (settings().customTools ?? []).find((t) => t.name === name);
   const handler: ToolHandler | undefined = Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : undefined;
   let connectionName = settings().defaultConnection ?? "default";
+  let hint = "";
+  const mask = maskStateFor(identity);
   const span = startToolSpan(name, { "mcp.transport": identity.transport, "enduser.id": identity.user ?? undefined, "mcp.role": identity.role ?? undefined });
   try {
     if ((!handler && !custom) || !toolAllowed(name, identity)) {
@@ -5767,20 +6651,44 @@ async function dispatchToolCall(
       connectionName = args.connection;
     }
     const profile = resolveProfile(connectionName, identity);
-    const baseCtx: CallContext = { profile, database: null, identity, signal: extra.signal, server, toolName: name };
-    const text = await callContext.run(baseCtx, async () => {
-      const run = () => (custom ? handleCustomTool(custom, args) : handler!(args));
+    const baseCtx: CallContext = { profile, database: null, identity, signal: extra.signal, server, toolName: name, mask };
+    const execute = async (): Promise<string> => {
+      const run = async () => {
+        try {
+          return await (custom ? handleCustomTool(custom, args) : handler!(args));
+        } catch (err) {
+          // Looked up here, while the call's database is still selected.
+          if (!custom && !mask?.sensitive && typeof args.query === "string") hint = await nameErrorHint(err, args.query);
+          throw err;
+        }
+      };
       if (!UNSCOPED_TOOLS.has(name) && args.database !== undefined && args.database !== null && args.database !== "") {
         return withDatabase(String(args.database), run);
       }
       return run();
+    };
+    const text = await callContext.run(baseCtx, async () => {
+      await beforeTool(name, args, custom);
+      let result: string;
+      try {
+        result = await execute();
+        // Definitions, plans and other sessions' statements can quote data too.
+        if (mask) result = scrubResult(result, mask.hide);
+      } catch (err) {
+        await afterTool(name, args, custom, { error: `${describeError(err)}${hint}` });
+        throw err;
+      }
+      await afterTool(name, args, custom, { result });
+      if (!UNSCOPED_TOOLS.has(name)) checkLoginOnce();
+      return result;
     });
     span.end("ok");
     recordToolCall(name, "ok", Date.now() - startedAt, connectionName);
     auditLog({ event: "call", tool: name, outcome: "ok", durationMs: Date.now() - startedAt, connection: connectionName });
     return { content: [{ type: "text", text }] };
   } catch (error) {
-    span.end("error", error);
+    const logged = maskingOn() ? new Error(errorForLog(error)) : error;
+    span.end("error", logged);
     recordToolCall(name, "error", Date.now() - startedAt, connectionName);
     // Full detail (stack, driver metadata) goes to the operator's log only;
     // the caller gets the sanitized form. See describeError(). The statement
@@ -5793,10 +6701,10 @@ async function dispatchToolCall(
       durationMs: Date.now() - startedAt,
       connection: connectionName,
       ...(typeof args.query === "string" ? { query: truncateForLog(args.query) } : {}),
-      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      error: maskingOn() ? errorForLog(error) : error instanceof Error ? `${error.name}: ${error.message}` : String(error),
     });
-    if (!(SETTINGS?.audit?.enabled ?? AUDIT_LOG)) console.error(`[mssql-mcp] ${name} failed:`, error);
-    return { content: [{ type: "text", text: `Error: ${describeError(error)}` }], isError: true };
+    if (!(SETTINGS?.audit?.enabled ?? AUDIT_LOG)) console.error(`[mssql-mcp] ${name} failed:`, maskingOn() ? errorForLog(error) : error);
+    return { content: [{ type: "text", text: `Error: ${describeError(error, mask)}${hint}` }], isError: true };
   }
 }
 
@@ -5839,8 +6747,9 @@ async function readResourceFor(uri: string, identity: Identity): Promise<string>
   const conn = decodeURIComponent(m[1]);
   const rest = m[2].split("/").map((p) => decodeURIComponent(p));
   const profile = resolveProfile(conn, identity);
-  const ctx: CallContext = { profile, database: null, identity, toolName: "resource" };
-  return callContext.run(ctx, async () => {
+  const mask = maskStateFor(identity);
+  const ctx: CallContext = { profile, database: null, identity, toolName: "resource", mask };
+  const text = await callContext.run(ctx, async () => {
     if (rest.length === 1 && rest[0] === "databases") return handleListDatabases({ response_format: "json" });
     if (rest.length === 2 && rest[1] === "tables") return withDatabase(rest[0], () => handleListTables({ response_format: "json" }));
     if (rest.length === 4 && rest[1] === "table") {
@@ -5858,6 +6767,7 @@ async function readResourceFor(uri: string, identity: Identity): Promise<string>
     }
     throw new Error(`Unknown resource URI '${uri}'.`);
   });
+  return mask ? scrubResult(text, mask.hide) : text;
 }
 
 // ---------------------------------------------------------------------------
@@ -5893,7 +6803,7 @@ const PROMPTS: Array<{ name: string; description: string; arguments: Array<{ nam
     arguments: [],
     build: () =>
       "Investigate current SQL Server performance:\n" +
-      "1. mssql_performance_health for waits, memory and recommendations.\n" +
+      "1. mssql_performance_health for waits, memory and recommendations; mssql_health_check for risky settings and slow disks.\n" +
       "2. mssql_find_blocking for live blocking chains.\n" +
       "3. mssql_top_queries (metric cpu, then reads) and mssql_query_store mode 'regressed' for queries that got slower.\n" +
       "4. mssql_monitor_usage for sessions and buffer usage.\n" +
@@ -6107,9 +7017,10 @@ async function checkConnections(): Promise<boolean> {
       }
       const row = await callContext.run({ profile, database: null, identity }, async () => {
         const r = await (await getPool()).request().query("SELECT @@SERVERNAME AS server, DB_NAME() AS db, SUSER_SNAME() AS login, CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(30)) AS version");
-        return r.recordset[0];
+        return { ...r.recordset[0], warning: await privilegedLoginWarning().catch(() => null) };
       });
       process.stdout.write(`- ${name}: OK  server=${row.server} db=${row.db} login=${row.login} version=${row.version} mode=${profile.readOnly ? "read-only" : "write"}\n`);
+      if (row.warning) process.stdout.write(`  WARNING: ${row.warning}\n`);
     } catch (err) {
       ok = false;
       process.stdout.write(`- ${name}: FAILED  ${describeError(err)}\n`);

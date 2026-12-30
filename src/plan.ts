@@ -31,6 +31,13 @@ export interface PlanReferences {
   columns: PlanColumnRef[];
   /** Scalar UDFs and table-valued functions whose bodies are NOT expanded in the plan. */
   functions: string[];
+  /**
+   * Indexed views the plan reads directly. The optimizer may substitute one for
+   * its base tables, which then do not appear in `columns` at all.
+   */
+  indexedViews: PlanObjectRef[];
+  /** Set when the base columns behind an indexed view could not be listed. */
+  unverified?: boolean;
   /** Remote (linked-server) access in the plan. */
   remote: boolean;
   /** Number of statements the plan covers. */
@@ -120,6 +127,7 @@ export function extractPlanReferences(xml: string): PlanReferences {
   const objects: PlanObjectRef[] = [];
   const columns: PlanColumnRef[] = [];
   const functions = new Set<string>();
+  const indexedViews = new Map<string, PlanObjectRef>();
   const seenObj = new Set<string>();
   const seenCol = new Set<string>();
 
@@ -135,6 +143,7 @@ export function extractPlanReferences(xml: string): PlanReferences {
     // checked like any other object.
     const isTemp = (table.startsWith("#") && !table.startsWith("##")) || table.startsWith("@");
     const key = `${database}|${schema}|${table}`.toLowerCase();
+    if (/^View/.test(attr(tag, "IndexKind") ?? "")) indexedViews.set(key, { database, schema, table, isTemp });
     if (!seenObj.has(key)) {
       seenObj.add(key);
       objects.push({ database, schema, table, isTemp });
@@ -192,7 +201,7 @@ export function extractPlanReferences(xml: string): PlanReferences {
     }
     statements.push({ element: m[1], type: attr(tag, "StatementType") ?? "", text: attr(tag, "StatementText") ?? "", hasPlan, expanded });
   }
-  return { objects, columns, functions: [...functions], remote, statementCount, statements };
+  return { objects, columns, functions: [...functions], indexedViews: [...indexedViews.values()], remote, statementCount, statements };
 }
 
 export function describePlan(xml: string, maxOperators = 15): PlanSummary {

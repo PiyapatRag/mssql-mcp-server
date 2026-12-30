@@ -18,7 +18,9 @@ and server-level operations under your control.
 - **Several connections and databases** in one server, with database allow-lists.
 - **Access policies** on tables and columns, verified against SQL Server's own compiled plan, and **Row-Level Security** through session context.
 - **Write confirmation** with a preview: a single-use token, or a prompt the user approves in the client (MCP elicitation).
-- **31 tools**, including Query Store analysis, blocking and deadlock diagnosis, table profiling, background jobs and file export, plus MCP **resources** and **prompts**.
+- **Query hooks**: your own script can allow, deny or ask the user before a query runs, and withhold a result afterwards.
+- **Masking**: personal data, passwords and secrets are hidden in results and logs, except for the roles and users you list.
+- **33 tools**, including a server health check, dependency lookup, Query Store analysis, blocking and deadlock diagnosis, table profiling, background jobs and file export, plus MCP **resources** and **prompts**.
 - **stdio or Streamable HTTP**, with bearer-token or JWT (OAuth / Entra ID) authentication, roles, a web UI and Prometheus metrics.
 - **Entra ID, Windows, named instances, connection strings, SSH tunnels**, and Always On read-intent routing.
 
@@ -201,6 +203,9 @@ database and credentials.
 | `MSSQL_ALLOW_OBJECTS` / `MSSQL_DENY_OBJECTS` / `MSSQL_DENY_COLUMNS` | [Access policy](#object-and-column-policies) patterns | - |
 | `MSSQL_SESSION_CONTEXT` | JSON object set as session context on every batch ([RLS](#row-level-security)) | - |
 | `MSSQL_WRITE_CONFIRMATION` | `off`, `token` or `elicit` ([write confirmation](#write-confirmation)) | `off` |
+| `MSSQL_ASK_USER` | Tools that need the user's approval on every call, e.g. `mssql_query,mssql_export_query` ([hooks](#query-hooks-and-user-approval)) | - |
+| `MSSQL_MASKING` | `true` hides personal data and secrets in results and logs ([masking](#masking-personal-data-and-secrets)) | `false` |
+| `MSSQL_MASK_SHOW_PII` / `MSSQL_MASK_SHOW_SECRETS` | Who sees the real values, e.g. `role:hr,user:ann@corp.com` | nobody |
 | `MSSQL_TOOLS_ENABLED` / `MSSQL_TOOLS_DISABLED` | Tool allow/deny lists (`*` wildcards) | all tools |
 | `MSSQL_AUDIT_LOG` | Audit every call to stderr | `true` |
 | `MSSQL_AUDIT_FILE`, `MSSQL_AUDIT_MAX_BYTES` | Also append the audit trail to a rotating file | - |
@@ -348,6 +353,97 @@ puts a person in the loop:
   They also run one transaction level deeper and verify `@@TRANCOUNT`
   afterwards.
 
+### Query hooks and user approval
+
+Three optional checks run around the tools that execute SQL or return table
+data. They only tighten access: an "allow" or an approval never skips the
+read-only guard, an access policy or write confirmation.
+
+```jsonc
+"hooks": {
+  "askUser": ["mssql_export_query"],                                      // always ask the user (or MSSQL_ASK_USER)
+  "pre":  { "command": ["node", "/secure/query-hook.mjs"], "timeoutMs": 5000 },   // before the call
+  "post": { "command": ["node", "/secure/result-hook.mjs"], "tools": ["mssql_query"] }  // after it
+}
+```
+
+A hook is a program that reads one JSON object from stdin: `event`, `tool`,
+`connection`, `database`, `mode`, `user`, `role`, `query`, `arguments`, and for
+`post` also `result` or `error`. It answers with:
+
+| Answer | Effect |
+| --- | --- |
+| exit code 0, no output | Allow |
+| exit code 0, `{"decision": "allow" \| "deny" \| "ask", "reason": "..."}` | That decision. `ask` shows the user the full statement and the reason |
+| exit code 2 | Deny; stderr is the reason |
+| anything else: crash, timeout (default 10 s), invalid output | Deny |
+
+- **`ask`** uses MCP elicitation. If the client does not support it, the call is refused.
+- **`post`** runs after the statement, so it can withhold a result but cannot undo a write. `ask` counts as deny here.
+- Hooks start without a shell and do not receive the `MSSQL_*` variables. A `post` hook does receive the result data.
+- By default hooks cover `mssql_query`, `mssql_explain`, `mssql_execute_procedure`, `mssql_job_start`,
+  `mssql_job_status`, `mssql_export_query`, `mssql_sample_data`, `mssql_profile_table` and custom tools;
+  `tools` replaces that list. An export writes its file before the `post` hook runs.
+- Decisions are recorded in the audit trail.
+
+[examples/query-hook.mjs](examples/query-hook.mjs) is a starting point.
+Matching query text is a convenience, not a security boundary: use a policy for
+tables and columns that must stay hidden.
+
+### Masking personal data and secrets
+
+With masking on, personal data and secrets appear as `[hidden: pii]` and
+`[hidden: secret]`, unless the caller is listed under `showTo`:
+
+```jsonc
+"masking": {                                  // or MSSQL_MASKING=true
+  "showTo": {
+    "pii": ["role:hr", "user:ann@corp.com"],  // who sees personal data
+    "secrets": ["role:dba"]                   // who sees passwords and secrets
+  },
+  "piiColumns": ["*Salary"],                  // extra columns to hide (names only, * wildcard)
+  "secretColumns": ["LicenseCode"],
+  "ignoreColumns": ["SupportEmail"]           // columns the built-in list gets wrong
+}
+```
+
+Only this configuration decides who sees real values. A tool argument, a hook or
+a user approval cannot change it. A misspelt setting or an unknown role stops
+the server from starting.
+
+**What is hidden**
+
+- **By column name:** passwords, tokens, API keys, connection strings, card
+  security codes; e-mail, phone, address, birth date, person names, national ID,
+  passport, tax ID, card and bank account numbers, in English and Thai. The
+  server asks SQL Server where every output column comes from, so aliases, views,
+  procedures and `SELECT *` do not get around it.
+- **By value, in any text:** e-mail addresses, card numbers and Thai national IDs
+  (with a valid checksum), JWTs, cloud and GitHub keys, private keys, and
+  `password = '...'`.
+- **Everywhere:** query results, samples, profiles, procedure output, background
+  jobs, export files, error messages, and what a `post` hook receives.
+- **In logs, for every caller:** literals in logged SQL and values quoted in
+  error messages. User names stay in the audit trail.
+
+**Good to know**
+
+- The login needs `GRANT SHOWPLAN`. Without it, queries are refused. `SET` options and `USE` are refused as well.
+- Literals in other sessions' statements (top queries, Query Store, locks, blocking, deadlocks) are hidden too.
+- When a statement uses a hidden column, computed columns are hidden too, because
+  their origin cannot be proven: `SELECT City, COUNT(*) ... WHERE Email LIKE '%x'`
+  shows `City` but hides the count. The same goes for `UNION`, variables, temp
+  tables, several statements in one call, and user-defined functions.
+- Masking hides values; it does not stop guessing. `WHERE Password LIKE 'a%'`
+  still reveals whether rows match. Someone with write access can also copy a
+  column under another name. Use `denyColumns` (below) or `DENY SELECT` for data
+  that must never be reachable.
+- A persisted computed column built from a hidden one needs its own entry in
+  `piiColumns` or `secretColumns`.
+- On stdio the user is unknown, so only `role:` entries match. Over HTTP, `user:`
+  is the token's `name` or the JWT claim. Set `userClaim` to a claim users cannot
+  edit themselves.
+
 ### Object and column policies
 
 A policy limits which tables and columns a connection or role may touch:
@@ -385,6 +481,9 @@ the following is true:
 - it executes a procedure whose body is not in the plan (encrypted, CLR or
   extended procedures);
 - it uses a linked server;
+- it reads an indexed view whose base columns the login cannot see;
+- it calls `sys.dm_db_stats_histogram`, `fn_dblog` or `fn_dump_dblog`, which
+  return raw table values;
 - it runs dynamic SQL inside a procedure.
 
 Metadata tools (`mssql_get_schema`, `mssql_sample_data`, `mssql_list_tables`,
@@ -441,6 +540,13 @@ A role's deny lists add to the connection's, its allow list must also match,
 `MSSQL_TOOLS_*`) accept names and `*` patterns. Disabled tools disappear from
 `tools/list` and are refused if called anyway.
 
+The full tool list costs the model roughly 6,900 tokens. If you only need
+queries and schema, this preset brings it down to about 1,500:
+
+```bash
+MSSQL_TOOLS_ENABLED=mssql_query,mssql_search_objects,mssql_get_schema,mssql_get_relationships,mssql_explain
+```
+
 ## Tools
 
 Every tool accepts `database` (and `connection` when several are configured).
@@ -451,12 +557,12 @@ Most accept `response_format`: `markdown` (default for exploration), `json`
 
 | Tool | Description |
 | --- | --- |
-| `mssql_query` | Run SQL under the mode's guard. `parameters` are sent as real SQL parameters (`{"id": 42, "since": {"value": "2026-01-01", "type": "date"}}`), never spliced into the text. Streams and pages results (`maxRows`, `offset`), returns further result sets, and reports rows affected. Supports `preview`, `dryRun` and `confirmationToken` in write mode. |
+| `mssql_query` | Run SQL under the mode's guard. A wrong column or table name is answered with the real ones. `parameters` are sent as real SQL parameters (`{"id": 42, "since": {"value": "2026-01-01", "type": "date"}}`), never spliced into the text. Streams and pages results (`maxRows`, `offset`), returns further result sets, and reports rows affected. Supports `preview`, `dryRun` and `confirmationToken` in write mode. |
 | `mssql_explain` | Execution plan. `estimated` compiles only; `actual` executes inside an always-rolled-back transaction and reports real row counts. Gives the statements, costliest operators, estimated vs actual rows, missing-index suggestions with `CREATE INDEX` text, and plan warnings; `includeXml` adds the raw showplan. |
 | `mssql_execute_procedure` | Call a procedure with typed input and `OUTPUT` parameters (`{"Count": {"type": "int", "output": true}}`). Returns every result set, the return value and the output values. Subject to `allowedProcedures`. |
 | `mssql_job_start` / `mssql_job_status` / `mssql_job_cancel` / `mssql_job_list` | Run a long read query in the background, poll it, page through its rows, or cancel it on the server. Jobs belong to the caller who started them and expire after an hour. |
 | `mssql_export_query` | Stream a full result set to a CSV, JSON or JSON-lines file inside the export directory. Shown only when `MSSQL_EXPORT_DIR` / `export.dir` is set; plain file names only, no overwrite unless asked (and never through a link). Read-only statements only, also on a write-enabled connection. |
-| `mssql_test_connection` | Server, version, edition and its limits, database, login and mode. |
+| `mssql_test_connection` | Server, version, edition and its limits, database, login and mode. Warns when the login has more rights than it should. |
 | `mssql_list_connections` | Connections available to this caller, with mode, databases, policy and confirmation settings. |
 
 ### Schema exploration
@@ -464,13 +570,14 @@ Most accept `response_format`: `markdown` (default for exploration), `json`
 | Tool | Description |
 | --- | --- |
 | `mssql_list_databases` | Databases with state, recovery model and compatibility level. |
-| `mssql_list_tables` | Tables with row counts and size, optionally by schema. |
-| `mssql_get_schema` | Columns, types (with length, precision and scale), defaults, primary and foreign keys. |
+| `mssql_list_tables` | Tables with row counts, size and description, optionally by schema. |
+| `mssql_get_schema` | Columns, types (with length, precision and scale), defaults, primary and foreign keys, and the documented descriptions (`MS_Description`). |
 | `mssql_get_constraints` | Primary key, unique, foreign key, CHECK and DEFAULT constraints; flags disabled or untrusted ones. |
 | `mssql_get_relationships` | Foreign-key graph with referential actions. |
 | `mssql_get_views` | Views and their definitions. |
 | `mssql_get_stored_procedures` | Procedures, parameters and complete definitions (no 4,000-character cut-off). |
 | `mssql_search_objects` | Find tables, views, procedures, functions, triggers, synonyms, sequences and columns by name. |
+| `mssql_get_dependencies` | What uses an object (views, procedures, triggers, foreign keys, synonyms) and what it uses. Direct references in the same database; dynamic SQL is not tracked. |
 | `mssql_search_definitions` | Search the source of procedures, views, functions and triggers. |
 | `mssql_sample_data` | First rows of a table, without writing SQL. |
 | `mssql_profile_table` | Per column: null %, distinct count, min/max, average and standard deviation, text lengths, most frequent values. |
@@ -481,7 +588,8 @@ Most accept `response_format`: `markdown` (default for exploration), `json`
 | --- | --- |
 | `mssql_query_store` | Query Store: `status`, `top` queries by duration/CPU/reads/writes/memory/executions over the last N hours, `regressed` queries against the previous window, `plan_history` for a query, and `forced_plans`. Unlike the plan cache, Query Store survives restarts. |
 | `mssql_top_queries` | Most expensive queries in the plan cache. |
-| `mssql_analyze_indexes` | Index usage and missing-index suggestions. |
+| `mssql_health_check` | Prioritized findings on configuration, database settings, backups, CHECKDB and damaged pages, Agent jobs and disk latency. Sections the login may not read are listed as not checked. |
+| `mssql_analyze_indexes` | Index columns and usage, indexes that are never read, redundant indexes, and missing-index suggestions. |
 | `mssql_index_fragmentation` | Fragmentation with REBUILD/REORGANIZE statements (`ONLINE = ON` where the edition supports it). |
 | `mssql_performance_health` | Waits, memory and workload counters with rule-based recommendations. |
 | `mssql_analyze_storage` | Largest tables and database files. |
@@ -502,6 +610,7 @@ Most accept `response_format`: `markdown` (default for exploration), `json`
 | Query, plan, schema, Query Store tools | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `mssql_monitor_locks` / `mssql_find_blocking` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `mssql_get_deadlocks` | ✅ | ✅ | ✅ | ✅ | ⚠️ needs a database-scoped XE session |
+| `mssql_health_check` | ✅ no Agent section | ✅ | ✅ | ⚠️ no backup / CHECKDB sections | ⚠️ database settings only |
 | `mssql_list_databases` / `mssql_monitor_usage` | ✅ | ✅ | ✅ | ✅ | ⚠️ database scope |
 
 ## Resources and prompts
@@ -627,6 +736,7 @@ GRANT VIEW DEFINITION TO mcp_readonly;            -- schema and procedure source
 GRANT VIEW DATABASE STATE TO mcp_readonly;        -- Query Store, fragmentation
 GRANT SHOWPLAN TO mcp_readonly;                   -- execution plans, previews, access policies
 -- GRANT EXECUTE ON OBJECT::dbo.GetReport TO mcp_readonly;  -- per allow-listed procedure
+-- Agent jobs in mssql_health_check: see section 4 of the script (SELECT on two msdb tables)
 ```
 
 Best practices:

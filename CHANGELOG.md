@@ -8,6 +8,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Query hooks and user approval:** `hooks.pre` runs your own program before a
+  query (allow, deny or ask the user), `hooks.post` can withhold a result, and
+  `hooks.askUser` / `MSSQL_ASK_USER` asks for approval on every call of the
+  named tools. They only tighten access, and any failure refuses the call.
+- **Masking** (`masking`, `MSSQL_MASKING`, off by default): personal data,
+  passwords and secrets are hidden in results, exports, errors and logs.
+  `showTo` lists the roles and users who see the real values. Columns are traced
+  to their source, so aliases and views do not get around it.
+- **`mssql_health_check`:** configuration, database settings, backups, CHECKDB,
+  Agent jobs and disk latency as prioritized findings.
+- **`mssql_get_dependencies`:** what uses an object, and what it uses.
+- **Descriptions** (`MS_Description`) in `mssql_get_schema` and
+  `mssql_list_tables`.
+- **Name hints:** an invalid column or table name in `mssql_query`,
+  `mssql_explain` and similar tools is answered with the real names, within the
+  access policy.
+- **Login warning** in the log, `mssql_test_connection` and `--check-config`
+  when the login is sysadmin, has `CONTROL SERVER`, or is `db_owner` on a
+  read-only connection.
+- `mssql_analyze_indexes` lists index columns, indexes that are never read, and
+  redundant indexes.
+- **Isolation level and lock timeout** (`MSSQL_ISOLATION_LEVEL`,
+  `MSSQL_LOCK_TIMEOUT`): keep reads from blocking, or being blocked by, writers
+  on a busy database.
+- `server.json` and `mcpName` for the official MCP registry.
+
+### Changed
+
+- Roles and `tools.disabled` lists do not know the two new tools: add
+  `mssql_health_check` and `mssql_get_dependencies` where they should be off.
+- `mssql_analyze_indexes` returns at most 200 index rows; table names in its
+  missing-index section are now `schema.table`.
+- An access policy now refuses `sys.dm_db_stats_histogram`, `fn_dblog` and
+  `fn_dump_dblog`, and queries on an indexed view whose base columns the login
+  cannot see (see Security).
+
+### Security
+
+- **Access policy bypass:** `sys.dm_db_stats_histogram` and `fn_dblog` could
+  return values of a denied column. They are now refused while a policy
+  restricts objects or columns.
+- **Access policy bypass:** when an indexed view covered a denied table or column,
+  SQL Server could answer from the view, and the policy did not notice. The
+  view's base columns are now checked too.
+- Docker image: the base image is pinned by digest, OS packages are patched at
+  build time, and npm is removed from the runtime image.
+
+### Fixed
+
+- `mssql_analyze_indexes` ignored the schema in `tableName`, did not apply it to
+  the missing-index section, and did not apply the access policy: names of
+  denied tables and columns were visible.
+
 ## [2.1.1] — 2026-12-13
 
 2.1.0 was tagged on GitHub and published as a Docker image but never to npm;

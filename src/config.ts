@@ -14,6 +14,8 @@
 // built from the MSSQL_* environment variables, exactly as in 2.x.
 // ---------------------------------------------------------------------------
 
+import type { HookSettings } from "./hooks.js";
+import type { MaskingSettings } from "./masking.js";
 import * as fs from "fs";
 import * as path from "path";
 import { parseArgs } from "util";
@@ -246,6 +248,15 @@ export interface ServerSettings {
   customTools?: CustomToolSettings[];
   audit?: AuditSettings;
   export?: { dir?: string; maxRows?: number };
+  /** Extra checks around tools that run SQL or return table data (see hooks.ts). They can only tighten access. */
+  hooks?: {
+    pre?: HookSettings;
+    post?: HookSettings;
+    /** Tool-name patterns that need the user's approval on every call (MCP elicitation). */
+    askUser?: string[];
+  };
+  /** Hide personal data and secrets in results and logs (see masking.ts). `true` in a file means defaults. */
+  masking?: MaskingSettings;
   jobs?: { maxConcurrent?: number; ttlSeconds?: number; maxRows?: number };
   transport?: "stdio" | "http";
   http?: HttpSettings;
@@ -666,6 +677,38 @@ export function hasRoles(s: ServerSettings): boolean {
   return Boolean(s.roles && Object.keys(s.roles).length > 0);
 }
 
+/** A typo here would show data that was meant to be hidden, so every key is checked. */
+function validateMasking(s: ServerSettings, isTextList: (v: unknown) => v is string[]): string[] {
+  const m: unknown = s.masking;
+  if (m === undefined) return [];
+  if (m === null || typeof m !== "object" || Array.isArray(m)) return ["masking must be true, false or an object."];
+  const errors: string[] = [];
+  for (const [key, value] of Object.entries(m)) {
+    if (key === "enabled") {
+      if (typeof value !== "boolean") errors.push("masking.enabled must be true or false.");
+    } else if (key === "piiColumns" || key === "secretColumns" || key === "ignoreColumns") {
+      if (!isTextList(value)) errors.push(`masking.${key} must be a list of column names.`);
+      else for (const c of value) if (/[.\[\]]/.test(c)) errors.push(`masking.${key}: '${c}' must be a column name only, without table or brackets.`);
+    } else if (key === "showTo") {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        errors.push("masking.showTo must be an object with pii and/or secrets.");
+        continue;
+      }
+      for (const [kind, who] of Object.entries(value)) {
+        if (kind !== "pii" && kind !== "secrets") errors.push(`masking.showTo.${kind} is not a known setting (use pii or secrets).`);
+        else if (!isTextList(who)) errors.push(`masking.showTo.${kind} must be a list of "role:<name>" or "user:<name>".`);
+        else {
+          for (const e of who) {
+            if (!/^(?:role|user):\S/.test(e)) errors.push(`masking.showTo.${kind}: '${e}' must start with role: or user:.`);
+            else if (e.startsWith("role:") && !lookupRole(s, e.slice(5))) errors.push(`masking.showTo.${kind}: role '${e.slice(5)}' is not defined under "roles".`);
+          }
+        }
+      }
+    } else errors.push(`masking.${key} is not a known setting.`);
+  }
+  return errors;
+}
+
 export function validateSettings(s: ServerSettings): string[] {
   const errors: string[] = [];
   const conns = s.connections ?? {};
@@ -724,6 +767,29 @@ export function validateSettings(s: ServerSettings): string[] {
       }
     }
   }
+  // A mistyped hook must stop the server from starting, not leave it unguarded.
+  const isTextList = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x !== "");
+  const hooks: unknown = s.hooks ?? {};
+  if (typeof hooks !== "object" || Array.isArray(hooks)) errors.push("hooks must be an object.");
+  else {
+    for (const [key, value] of Object.entries(hooks as Record<string, unknown>)) {
+      if (key === "askUser") {
+        if (!isTextList(value)) errors.push("hooks.askUser must be a list of tool names.");
+        continue;
+      }
+      if (key !== "pre" && key !== "post") {
+        errors.push(`hooks.${key} is not a known setting (use pre, post or askUser).`);
+        continue;
+      }
+      const h = value as Partial<HookSettings> | null;
+      if (!isTextList(h?.command)) errors.push(`hooks.${key}.command must be a list: the program, then its arguments.`);
+      if (h?.tools !== undefined && !isTextList(h.tools)) errors.push(`hooks.${key}.tools must be a list of tool names.`);
+      if (h?.timeoutMs !== undefined && !(Number.isInteger(h.timeoutMs) && h.timeoutMs >= 100 && h.timeoutMs <= 600_000)) {
+        errors.push(`hooks.${key}.timeoutMs must be a whole number from 100 to 600000.`);
+      }
+    }
+  }
+  errors.push(...validateMasking(s, isTextList));
   const auth = s.http?.auth;
   if (auth && !["none", "bearer", "jwt"].includes(auth.type)) errors.push(`http.auth.type must be none, bearer or jwt.`);
   if (auth?.type === "bearer" && !(auth.tokens && auth.tokens.length > 0)) {
@@ -824,6 +890,24 @@ export function loadSettings(cli: CliOptions, env: NodeJS.ProcessEnv): LoadedSet
   if (cli.enableTools) tools.enabled = cli.enableTools;
   if (cli.disableTools) tools.disabled = [...(tools.disabled ?? []), ...cli.disableTools];
   settings.tools = tools;
+
+  const askUser = listOrUndefined(env.MSSQL_ASK_USER);
+  if (askUser && !settings.hooks?.askUser) settings.hooks = { ...settings.hooks, askUser };
+
+  // Masking: `true`/`false` is shorthand; anything unexpected is left for validateSettings to refuse.
+  const flag = env.MSSQL_MASKING?.trim().toLowerCase();
+  const wanted: unknown = settings.masking ?? (flag ? (({ true: true, "1": true, false: false, "0": false }) as Record<string, boolean>)[flag] ?? flag : undefined);
+  if (typeof wanted === "boolean") settings.masking = { enabled: wanted };
+  else if (wanted !== undefined) settings.masking = wanted as MaskingSettings;
+  const showPii = listOrUndefined(env.MSSQL_MASK_SHOW_PII);
+  const showSecrets = listOrUndefined(env.MSSQL_MASK_SHOW_SECRETS);
+  if ((showPii || showSecrets) && settings.masking === undefined) {
+    throw new Error("MSSQL_MASK_SHOW_PII / MSSQL_MASK_SHOW_SECRETS are set but masking is off. Set MSSQL_MASKING=true (or false to turn it off on purpose).");
+  }
+  if ((showPii || showSecrets) && typeof settings.masking === "object" && settings.masking !== null) {
+    const showTo = settings.masking.showTo;
+    settings.masking = { ...settings.masking, showTo: { ...(showPii ? { pii: showPii } : {}), ...(showSecrets ? { secrets: showSecrets } : {}), ...showTo } };
+  }
 
   // Audit
   const audit: AuditSettings = { ...(settings.audit ?? {}) };

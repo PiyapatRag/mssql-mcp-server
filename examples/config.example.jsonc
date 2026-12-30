@@ -77,6 +77,19 @@
   ],
 
   "tools": { "disabled": [] },
+
+  // Extra checks around queries; they can only tighten access. See the README.
+  // "hooks": {
+  //   "askUser": ["mssql_export_query"],
+  //   "pre": { "command": ["node", "/secure/query-hook.mjs"], "timeoutMs": 5000 }
+  // },
+
+  // Hide personal data and secrets in results and logs, except for these callers.
+  // "masking": {
+  //   "showTo": { "pii": ["role:analyst"], "secrets": ["user:ann@corp.com"] },
+  //   "piiColumns": ["*Salary"]
+  // },
+
   "audit": { "file": "/var/log/mssql-mcp/audit.jsonl", "maxBytes": 10485760, "maxFiles": 5 },
   "export": { "dir": "/data/export", "maxRows": 1000000 },
 

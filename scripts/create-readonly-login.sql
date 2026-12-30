@@ -133,7 +133,17 @@ GO
 ------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
--- 4. (Optional, stricter) Lock down to specific schemas/tables instead of the
+-- 4. (Optional) SQL Agent job status in mssql_health_check. Read-only; exposes
+--    job names and outcomes. Job step commands (sysjobsteps) stay hidden.
+--
+--    USE [msdb];
+--    CREATE USER [mcp_readonly] FOR LOGIN [mcp_readonly];
+--    GRANT SELECT ON dbo.sysjobs       TO [mcp_readonly];
+--    GRANT SELECT ON dbo.sysjobhistory TO [mcp_readonly];
+------------------------------------------------------------------------------
+
+------------------------------------------------------------------------------
+-- 5. (Optional, stricter) Lock down to specific schemas/tables instead of the
 --    whole database. Comment out the db_datareader line above and use:
 --
 --    GRANT SELECT ON SCHEMA::[dbo] TO [mcp_readonly];
@@ -143,7 +153,7 @@ GO
 ------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
--- 5. Verify the effective permissions (run while connected AS mcp_readonly,
+-- 6. Verify the effective permissions (run while connected AS mcp_readonly,
 --    or use EXECUTE AS USER to test).
 --
 --    EXECUTE AS USER = 'mcp_readonly';

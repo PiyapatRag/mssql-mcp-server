@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.PiyapatRag/mssql-mcp-server",
+  "title": "MS SQL Server (read-only by default)",
+  "description": "Secure SQL Server access: guarded queries, schema, plans, health checks and column policies.",
+  "repository": {
+    "url": "https://github.com/PiyapatRag/mssql-mcp-server",
+    "source": "github"
+  },
+  "version": "2.1.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@piyapat/mssql-mcp-server",
+      "version": "2.1.1",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "MSSQL_SERVER", "description": "Host or IP; host\\INSTANCE for a named instance", "isRequired": true },
+        { "name": "MSSQL_DATABASE", "description": "Default database", "isRequired": true },
+        { "name": "MSSQL_USER", "description": "Login name; use a read-only login" },
+        { "name": "MSSQL_PASSWORD", "description": "Password of the login", "isSecret": true },
+        { "name": "MSSQL_PORT", "description": "TCP port", "default": "1433" },
+        { "name": "MSSQL_AUTH", "description": "sql, ntlm, windows or an entra-* type", "default": "sql" },
+        { "name": "MSSQL_TRUST_CERT", "description": "true accepts a self-signed certificate", "default": "false" },
+        { "name": "MSSQL_READ_ONLY", "description": "false allows writes", "default": "true" }
+      ]
+    }
+  ]
+}

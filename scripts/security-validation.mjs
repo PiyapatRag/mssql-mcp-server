@@ -105,8 +105,11 @@ const factory = new Function(
    return { classifyQuery, findDangerousStatement, writesToPersistentTable, quoteTableName,
             coerceInt, describeError, handleMssqlQuery, READ_ONLY,
             checkReferencesAgainstPolicy, checkDatabaseFence, digestValue, sessionContextPrefix,
-            NO_OBJECT_RESTRICTIONS, POLICY_NO_PLAN_OK, buildSqlConfig, withLockTimeout };`
+            NO_OBJECT_RESTRICTIONS, POLICY_NO_PLAN_OK, buildSqlConfig, withLockTimeout,
+            findRedundantIndexes, closestNames, tablesInQuery };`
 );
+// The developer's own MSSQL_* settings must not reach the server under test.
+for (const k of Object.keys(process.env)) if (k.startsWith("MSSQL_")) delete process.env[k];
 process.env.MSSQL_LOCK_TIMEOUT = "5000"; // section Q; settings are read once, on first use
 const api = factory(require, {});
 
@@ -558,6 +561,105 @@ check("read-only caller cannot change the lock timeout", callerSet, "rejected");
 check("read-only caller cannot change the isolation level", callerIso, "rejected");
 check("refused statements never reach the driver", fakeDb.lastQuery, "");
 check("batch-first DDL is not prefixed", api.withLockTimeout("/* c */ CREATE VIEW v AS SELECT 1 AS a"), "/* c */ CREATE VIEW v AS SELECT 1 AS a");
+
+console.log("\n=== R. Hooks ===");
+const hooks = buildRequire("./hooks.js");
+const verdict = (...a) => hooks.parseHookOutput(...a).decision;
+check("hook: exit 0 and silence allows", verdict(0, "", ""), "allow");
+check("hook: exit 2 denies", verdict(2, "", "no"), "deny");
+check("hook: other exit code denies", verdict(1, '{"decision":"allow"}', ""), "deny");
+check("hook: killed by a signal denies", verdict(null, "", ""), "deny");
+check("hook: unknown decision denies", verdict(0, '{"decision":"approve"}', ""), "deny");
+check("hook: JSON null denies", verdict(0, "null", ""), "deny");
+check("hook: ask is passed on", verdict(0, '{"decision":"ask"}', ""), "ask");
+check("hook: missing program denies", await hooks.runHook({ command: ["/no/such/program"] }, {}).then((d) => d.decision), "deny");
+const hookErrors = (h) => cfg.validateSettings({ connections: { d: {} }, hooks: h }).join(" | ");
+for (const [label, bad] of [
+  ["command as a string", { pre: { command: "node check.js" } }],
+  ["empty command", { pre: { command: [] } }],
+  ["null hook", { pre: null }],
+  ["misspelt event", { prehook: { command: ["x"] } }],
+  ["askUser as a string", { askUser: "mssql_query" }],
+  ["array", []],
+]) check(`hook config refused: ${label}`, hookErrors(bad) !== "", true);
+check("hook config accepted", hookErrors({ pre: { command: ["node", "a.js"], timeoutMs: 500 }, askUser: ["mssql_*"] }), "");
+
+console.log("\n=== S. Index overlap and name hints ===");
+const idx = (id, keys, o = {}) => ({ table: "dbo.T", name: `ix${id}`, id, removable: true, covers: true, keys, includes: [], filter: null, ...o });
+const redundant = (...l) => api.findRedundantIndexes(l).map((r) => `${r.index}<${r.coveredBy}`).join(",");
+check("identical indexes: only the newer is reported", redundant(idx(2, ["a"]), idx(3, ["a"])), "ix3<ix2");
+check("key prefix is redundant", redundant(idx(2, ["a"]), idx(3, ["a", "b"])), "ix2<ix3");
+check("different leading column is not", redundant(idx(2, ["b"]), idx(3, ["a", "b"])), "");
+check("different sort direction is not", redundant(idx(2, ["a DESC"]), idx(3, ["a", "b"])), "");
+check("include missing from the wider index is not", redundant(idx(2, ["a"], { includes: ["z"] }), idx(3, ["a", "b"])), "");
+check("different filter is not", redundant(idx(2, ["a"], { filter: "([x]=1)" }), idx(3, ["a", "b"])), "");
+check("a unique index is never proposed", redundant(idx(2, ["a"], { removable: false }), idx(3, ["a", "b"])), "");
+check("other tables are not compared", redundant(idx(2, ["a"]), idx(3, ["a", "b"], { table: "dbo.U" })), "");
+check("tables found; literals and comments ignored", api.tablesInQuery("SELECT 'FROM x' FROM [dbo].[A b] a JOIN \"C\" ON 1=1 -- FROM y").join("|"), "[dbo].[A b]|[C]");
+const near = (w, ...n) => api.closestNames(w, n.map((name) => ({ name }))).map((c) => c.name).join(",");
+check("typo found, unrelated name not", near("Custmers", "Customers", "Invoices"), "Customers");
+check("exact name ranks first", near("Orders", "OrdersArchive", "Orders"), "Orders,OrdersArchive");
+
+console.log("\n=== U. Masking ===");
+const mk = buildRequire("./masking.js");
+const kind = (n, s = {}) => mk.classifyColumn(n, s);
+for (const n of ["Password", "user_pwd", "PasswordHash", "ClientSecret", "APIKey", "RefreshToken", "ConnectionString", "CVV2", "\u0E23\u0E2B\u0E31\u0E2A\u0E1C\u0E48\u0E32\u0E19"]) check(`secret column: ${n}`, kind(n), "secret");
+for (const n of ["Email", "email_address", "HomePhone", "MobileNo", "SSN", "CitizenID", "NationalIdNumber", "PassportNo", "DateOfBirth", "LastName", "fullname", "CreditCardNumber", "IBAN", "AddressLine1", "\u0E17\u0E35\u0E48\u0E2D\u0E22\u0E39\u0E48"]) check(`PII column: ${n}`, kind(n), "pii");
+for (const n of ["ClassName", "Secretary", "PasswordChangedDate", "ProductName", "client_net_address", "IPAddress", "Microphone", "EmailSent", "AddressId", "TokenCount", "Opinion", "Hotel", "Shipping", "database_name", "Status"]) check(`ordinary column: ${n}`, kind(n), null);
+check("piiColumns wildcard", kind("NetSalary", { piiColumns: ["*salary"] }), "pii");
+check("ignoreColumns wins over the built-in names", kind("SupportEmail", { ignoreColumns: ["SupportEmail"] }), "ignored");
+check("explicit secretColumns wins over ignoreColumns", kind("Code", { secretColumns: ["Code"], ignoreColumns: ["*"] }), "secret");
+const hides = (showTo, role, user) => [...mk.hiddenKinds({ showTo }, { role, user })].join(",");
+check("showTo: nobody by default", hides(undefined, "hr", "ann"), "pii,secret");
+check("showTo: role sees PII only", hides({ pii: ["role:hr"] }, "hr", null), "secret");
+check("showTo: another role does not", hides({ pii: ["role:hr"] }, "HR2", null), "pii,secret");
+check("showTo: user by exact name", hides({ secrets: ["user:ann@corp.com"] }, null, "ann@corp.com"), "pii");
+check("showTo: a user named like a role gains nothing", hides({ pii: ["role:hr"], secrets: ["role:hr"] }, null, "hr"), "pii,secret");
+const scrubbed = (t, n) => mk.scrub(t, mk.BOTH_KINDS, n);
+for (const [label, t] of [
+  ["e-mail", "ann.b+x@mail.corp.com"], ["card", "4111 1111 1111 1111"], ["card, bare", "4111111111111111"], ["Thai ID", "1-1017-00230-70-8"],
+  ["JWT", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abc_def-1"], ["AWS key", "AKIAIOSFODNN7EXAMPLE"], ["GitHub token", `ghp_${"a1B2".repeat(9)}`],
+  ["private key", "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"], ["connection string", "Server=x;Pwd=abc;Encrypt=true"], ["password literal", "WITH PASSWORD = N'it''s me'"],
+]) {
+  const out = scrubbed(`before ${t} after`);
+  check(`value hidden: ${label}`, out.includes("[hidden: ") && out.startsWith("before ") && !/@mail|1111|00230|eyJ|AKIA|ghp_|MII|abc|it''s/.test(out), true);
+}
+for (const t of ["order 4111111111111112", "2026-12-30 10:11:12.1234567", "WHERE a.Password = b.Password", "@pwd = @p", "pkg@1.2.3", "1234567890123"]) check(`value kept: ${t}`, scrubbed(t), t);
+check("scrub stays fast on hostile text", (() => { const t0 = Date.now(); scrubbed("a".repeat(400000)); scrubbed("a@".repeat(200000)); scrubbed("a.".repeat(200000) + "@"); scrubbed("password = ".repeat(40000)); return Date.now() - t0 < 2000; })(), true);
+const js = mk.scrubResult(JSON.stringify({ a: "pwd='x\"y", b: ["ann@corp.com"], n: 4111111111111111 }), mk.BOTH_KINDS);
+check("scrubbed JSON stays valid", [JSON.parse(js).b[0], JSON.parse(js).n, js.includes('x\\"y')].join(), "[hidden: pii],4111111111111111,false");
+check("log keeps the statement, not its values", mk.hideLiterals("SELECT [it's] FROM U -- don't\nWHERE Name = N'hunter2' AND x = 'O''Brien'").replace(/\s+/g, " "), "SELECT [it's] FROM U WHERE Name = N'[hidden]' AND x = '[hidden]'");
+check("log: an unclosed literal is hidden", mk.hideLiterals("SELECT 'hunter2").includes("hunter2"), false);
+const sqlError = (number, message) => mk.errorForLog(Object.assign(new Error(message), { name: "RequestError", number }));
+check("log: conversion error loses the value", /Conversion failed.*\[SQL error 245\]/.test(sqlError(245, "Conversion failed when converting the nvarchar value 'hunter2' to data type int.")) && !sqlError(245, "x value 'hunter2'").includes("hunter2"), true);
+check("log: duplicate key loses the value", sqlError(2627, "Violation of PRIMARY KEY. The duplicate key value is (hunter2, 1).").includes("hunter2"), false);
+check("log: RAISERROR text is dropped", sqlError(50000, "hunter2 is wrong").includes("hunter2"), false);
+const nameError = Object.assign(new Error("Invalid object name 'dbo.X'."), { name: "RequestError", number: 208 });
+check("log: a name in a run-time error may be data", mk.errorForLog(nameError).includes("dbo.X"), false);
+mk.markCompileError(nameError);
+check("log: a wrong object name found while compiling is kept", mk.errorForLog(nameError).includes("dbo.X"), true);
+const maskRowOf = (sensitive, origin, row, set) => JSON.stringify(mk.maskRow({ hide: mk.BOTH_KINDS, settings: {}, sensitive, origin: new Map(origin) }, row, set));
+check("row: unknown origin is hidden once the statement is sensitive", maskRowOf("secret", [["Id", "clean"]], { Id: 1, x: "v", z: null }), '{"Id":1,"x":"[hidden: secret]","z":null}');
+check("row: origin does not carry over to a second result set", maskRowOf("secret", [["Id", "clean"]], { Id: 1 }, 1), '{"Id":"[hidden: secret]"}');
+check("row: duplicate names arrive as an array and are scrubbed", maskRowOf(null, [], { n: ["ok", "a@b.co"] }), '{"n":["ok","[hidden: pii]"]}');
+const maskErrors = (m, extra = {}) => cfg.validateSettings({ connections: { d: {} }, roles: { hr: {} }, masking: m, ...extra }).join(" | ");
+for (const [label, bad] of [
+  ["a string", "yes"], ["null", null], ["unknown key", { showto: {} }], ["unknown kind", { showTo: { secret: ["role:hr"] } }], ["undefined role", { showTo: { pii: ["role:hrr"] } }],
+  ["no prefix", { showTo: { pii: ["hr"] } }], ["plain string", { showTo: { pii: "role:hr" } }], ["column with a table", { piiColumns: ["dbo.U.Name"] }], ["enabled as text", { enabled: "false" }],
+]) check(`masking config refused: ${label}`, maskErrors(bad) !== "", true);
+check("masking config accepted", maskErrors({ piiColumns: ["*salary"], showTo: { pii: ["role:hr"], secrets: ["user:ann@corp.com"] } }), "");
+const maskEnv = (e) => cfg.loadSettings({}, { MSSQL_SERVER: "db", ...e }).settings.masking;
+check("masking is off by default", maskEnv({}), undefined);
+check("MSSQL_MASKING=true with a viewer", JSON.stringify(maskEnv({ MSSQL_MASKING: "true", MSSQL_MASK_SHOW_PII: "user:ann" })), '{"enabled":true,"showTo":{"pii":["user:ann"]}}');
+check("MSSQL_MASK_SHOW_PII without masking refuses to start", envThrows({ MSSQL_MASK_SHOW_PII: "user:ann" }), true);
+check("MSSQL_MASKING typo refuses to start", envThrows({ MSSQL_MASKING: "ture" }), true);
+
+console.log("\n=== T. MCP registry metadata ===");
+const readJson = (f) => JSON.parse(readFileSync(new URL(`../${f}`, import.meta.url), "utf8"));
+const pkgJson = readJson("package.json"), serverJson = readJson("server.json");
+check("server.json name matches mcpName", serverJson.name, pkgJson.mcpName);
+check("server.json versions match package.json", [serverJson.version, serverJson.packages[0].version].every((x) => x === pkgJson.version), true);
+check("server.json description fits the registry limit (100)", serverJson.description.length <= 100, true);
 
 console.log(`\n========== RESULT: ${pass} passed, ${fail} failed ==========`);
 if (failures.length) {
