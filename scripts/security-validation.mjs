@@ -25,7 +25,7 @@ const dummy = new Proxy(function () {}, {
 // which is what proves the pager cancels instead of draining the whole set.
 import { EventEmitter } from "events";
 
-const fakeDb = { rows: [], emitted: 0 };
+const fakeDb = { rows: [], emitted: 0, lastQuery: "" };
 
 class FakeRequest extends EventEmitter {
   constructor() {
@@ -35,7 +35,8 @@ class FakeRequest extends EventEmitter {
   }
   input() { return this; }
   cancel() { this.canceled = true; }
-  async query() {
+  async query(text) {
+    fakeDb.lastQuery = text;
     await new Promise((r) => setImmediate(r));
     const first = fakeDb.rows[0];
     this.emit("recordset", Object.fromEntries(Object.keys(first ?? {}).map((c) => [c, {}])));
@@ -104,8 +105,9 @@ const factory = new Function(
    return { classifyQuery, findDangerousStatement, writesToPersistentTable, quoteTableName,
             coerceInt, describeError, handleMssqlQuery, READ_ONLY,
             checkReferencesAgainstPolicy, checkDatabaseFence, digestValue, sessionContextPrefix,
-            NO_OBJECT_RESTRICTIONS, POLICY_NO_PLAN_OK };`
+            NO_OBJECT_RESTRICTIONS, POLICY_NO_PLAN_OK, buildSqlConfig, withLockTimeout };`
 );
+process.env.MSSQL_LOCK_TIMEOUT = "5000"; // section Q; settings are read once, on first use
 const api = factory(require, {});
 
 let pass = 0, fail = 0;
@@ -529,6 +531,33 @@ check("roleMap is an allow-list: unmapped 'dba' not granted", rr({ roles: ["dba"
 check("roleMap maps a listed group", rr({ roles: ["G1"] }, { roleMap: { G1: "reader" } }), "reader");
 check("no roleMap: prototype key not a role", rr({ roles: ["constructor"] }, {}), null);
 check("several roles: config order wins, not claim order", rr({ roles: ["dba", "reader"] }, {}), "reader");
+
+console.log("\n=== Q. Isolation level and lock timeout ===");
+const connErrors = (c) => cfg.validateSettings({ connections: { d: c } }).join(" | ");
+// The config file is unchecked JSON and lockTimeout is interpolated into SQL.
+for (const bad of ["5; DROP TABLE Users", "5000", 1.5, -2, NaN, null, 2 ** 31]) {
+  check(`lockTimeout ${JSON.stringify(bad)} (${typeof bad}) refused`, /lockTimeout must be/.test(connErrors({ lockTimeout: bad })), true);
+}
+for (const ok of [-1, 0, 5000]) check(`lockTimeout ${ok} accepted`, connErrors({ lockTimeout: ok }), "");
+const envThrows = (e) => { try { cfg.loadSettings({}, { MSSQL_SERVER: "db", ...e }); return false; } catch { return true; } };
+check("env lock timeout injection refuses to start", envThrows({ MSSQL_LOCK_TIMEOUT: "0; DROP TABLE Users" }), true);
+check("env unknown isolation level refuses to start", envThrows({ MSSQL_ISOLATION_LEVEL: "READ UNCOMMITED" }), true);
+check("isolation level injection refused", /isolationLevel/.test(connErrors({ isolationLevel: "SNAPSHOT; DROP TABLE Users" })), true);
+check("isolation level: case and underscores accepted", connErrors({ isolationLevel: "read_uncommitted" }), "");
+check("isolation level refused, not ignored, with the windows driver",
+  await api.buildSqlConfig({ conn: { isolationLevel: "SNAPSHOT", auth: { type: "windows" } } }, null, {}).then(() => "accepted", (e) => /not supported/.test(e.message)), true);
+console.error = () => {};
+await runQuery(1, {});
+const sent = fakeDb.lastQuery;
+fakeDb.lastQuery = "";
+const callerSet = await runQuery(1, { query: "SELECT 1 SET LOCK_TIMEOUT -1" }).then(() => "accepted", () => "rejected");
+const callerIso = await runQuery(1, { query: "DECLARE @a int; SET TRANSACTION/**/ISOLATION LEVEL SERIALIZABLE; SELECT @a" }).then(() => "accepted", () => "rejected");
+console.error = realConsoleError;
+check("mssql_query runs with the lock timeout", sent, "SET LOCK_TIMEOUT 5000;\nSELECT * FROM Users");
+check("read-only caller cannot change the lock timeout", callerSet, "rejected");
+check("read-only caller cannot change the isolation level", callerIso, "rejected");
+check("refused statements never reach the driver", fakeDb.lastQuery, "");
+check("batch-first DDL is not prefixed", api.withLockTimeout("/* c */ CREATE VIEW v AS SELECT 1 AS a"), "/* c */ CREATE VIEW v AS SELECT 1 AS a");
 
 console.log(`\n========== RESULT: ${pass} passed, ${fail} failed ==========`);
 if (failures.length) {

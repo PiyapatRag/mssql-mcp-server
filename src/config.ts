@@ -80,6 +80,16 @@ export interface PolicySettings {
 
 export type WriteConfirmation = "off" | "token" | "elicit";
 
+// Keys of mssql's sql.ISOLATION_LEVEL.
+const ISOLATION_LEVELS = ["READ_UNCOMMITTED", "READ_COMMITTED", "REPEATABLE_READ", "SERIALIZABLE", "SNAPSHOT"] as const;
+export type IsolationLevel = (typeof ISOLATION_LEVELS)[number];
+
+/** Case-insensitive, spaces or underscores: "read uncommitted" -> READ_UNCOMMITTED. Undefined when not a level. */
+export function parseIsolationLevel(v: unknown): IsolationLevel | undefined {
+  const key = String(v).trim().toUpperCase().replace(/[\s_]+/g, "_");
+  return ISOLATION_LEVELS.find((l) => l === key);
+}
+
 export interface ConnectionSettings {
   description?: string;
   connectionString?: string;
@@ -99,6 +109,10 @@ export interface ConnectionSettings {
   requestTimeout?: number;
   connectTimeout?: number;
   poolMax?: number;
+  /** Isolation level of every query on the connection (see parseIsolationLevel). Default READ COMMITTED. */
+  isolationLevel?: string;
+  /** SET LOCK_TIMEOUT in ms for mssql_query and mssql_sample_data. 0 = fail at once, -1 = wait forever (default). */
+  lockTimeout?: number;
   appName?: string;
   readOnly?: boolean;
   allowedProcedures?: string[];
@@ -582,6 +596,10 @@ export function connectionFromEnv(env: NodeJS.ProcessEnv, warnings: string[]): C
   if (ct !== undefined) conn.connectTimeout = ct;
   const pm = intOrUndefined(env.MSSQL_POOL_MAX, "MSSQL_POOL_MAX", warnings);
   if (pm !== undefined) conn.poolMax = pm;
+  // Bad values for these two are errors (validateSettings), not warnings:
+  // ignoring them would silently drop the protection they were set for.
+  if (env.MSSQL_ISOLATION_LEVEL?.trim()) conn.isolationLevel = env.MSSQL_ISOLATION_LEVEL;
+  if (env.MSSQL_LOCK_TIMEOUT?.trim()) conn.lockTimeout = Number(env.MSSQL_LOCK_TIMEOUT);
   if (env.MSSQL_APP_NAME) conn.appName = env.MSSQL_APP_NAME;
 
   // Read-only is the default; only a literal "false" disables it (as in 2.x).
@@ -665,6 +683,13 @@ export function validateSettings(s: ServerSettings): string[] {
     }
     if (c.writeConfirmation && !["off", "token", "elicit"].includes(c.writeConfirmation)) {
       errors.push(`Connection '${name}': writeConfirmation must be off, token or elicit.`);
+    }
+    if (c.isolationLevel !== undefined && !parseIsolationLevel(c.isolationLevel)) {
+      errors.push(`Connection '${name}': isolationLevel '${c.isolationLevel}' is not one of ${ISOLATION_LEVELS.join(", ").replace(/_/g, " ")}.`);
+    }
+    // Interpolated into SET LOCK_TIMEOUT, so it must really be an integer.
+    if (c.lockTimeout !== undefined && !(Number.isInteger(c.lockTimeout) && c.lockTimeout >= -1 && c.lockTimeout <= 2147483647)) {
+      errors.push(`Connection '${name}': lockTimeout must be a whole number of milliseconds (>= -1).`);
     }
     if (c.ssh && (!c.ssh.host || !c.ssh.username)) {
       errors.push(`Connection '${name}': ssh needs host and username.`);

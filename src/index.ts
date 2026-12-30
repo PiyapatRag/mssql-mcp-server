@@ -29,6 +29,7 @@ import {
   loadSettings,
   lookupRole,
   parseCli,
+  parseIsolationLevel,
   redactSettings,
 } from "./config.js";
 import { describePlan, extractPlanReferences, type PlanReferences, type PlanSummary } from "./plan.js";
@@ -1272,6 +1273,11 @@ async function buildAuthentication(
   }
 }
 
+function isolationLevelOf(conn: ConnectionSettings): number | undefined {
+  const level = conn.isolationLevel && parseIsolationLevel(conn.isolationLevel);
+  return level ? sql.ISOLATION_LEVEL[level] : undefined;
+}
+
 async function buildSqlConfig(profile: Profile, database: string | null, identity: Identity, poolMax?: number): Promise<BuiltConfig> {
   const conn: ConnectionSettings = { ...profile.conn };
 
@@ -1293,6 +1299,11 @@ async function buildSqlConfig(profile: Profile, database: string | null, identit
     } else if (!conn.auth && ((fromString as { user?: string }).user || (fromString as { password?: string }).password)) {
       conn.auth = { type: "sql", user: (fromString as { user?: string }).user, password: (fromString as { password?: string }).password };
     }
+  }
+
+  // connectionIsolationLevel is a tedious option; refuse rather than ignore it.
+  if (conn.isolationLevel && conn.auth?.type === "windows") {
+    throw new Error("isolationLevel is not supported with 'windows' authentication (msnodesqlv8 driver).");
   }
 
   const { host, instance: instFromServer } = splitServerAndInstance(conn.server);
@@ -1341,6 +1352,8 @@ async function buildSqlConfig(profile: Profile, database: string | null, identit
       // read scale-out) — keeps analytical load off the primary.
       ...(conn.applicationIntent ? { readOnlyIntent: conn.applicationIntent === "ReadOnly" } : {}),
       ...(conn.multiSubnetFailover !== undefined ? { multiSubnetFailover: conn.multiSubnetFailover } : {}),
+      // Set by the driver at connect time, so it covers every query.
+      ...(conn.isolationLevel ? { connectionIsolationLevel: isolationLevelOf(conn) } : {}),
       appName: conn.appName ?? "mssql-mcp-server",
     },
     pool: {
@@ -1497,6 +1510,17 @@ function sessionContextPrefix(values: Record<string, string | number | boolean> 
 // would make SQL Server reject them. They define objects rather than read
 // rows, so no session context is needed for them.
 const MUST_BE_FIRST_IN_BATCH = /^\s*(?:CREATE|ALTER|CREATE\s+OR\s+ALTER)\s+(?:VIEW|PROC(?:EDURE)?|FUNCTION|TRIGGER|SCHEMA|DEFAULT|RULE)\b/i;
+
+// Prepends SET LOCK_TIMEOUT to a statement that reads user tables, so a lock
+// held by another session fails it fast. Apply only AFTER guardStatement, which
+// refuses SET in read-only mode. query() runs through sp_executesql, so this
+// SET (or one a write-mode caller sends) ends with the call and never reaches
+// the next user of the pooled connection. lockTimeout is a validated integer.
+function withLockTimeout(query: string): string {
+  const ms = currentProfile().conn.lockTimeout;
+  if (ms === undefined || MUST_BE_FIRST_IN_BATCH.test(stripCommentsOnly(query))) return query;
+  return `SET LOCK_TIMEOUT ${ms};\n${query}`;
+}
 
 // Every request handed out for the current call:
 //   - is prefixed with sp_set_session_context for the profile's session
@@ -2530,7 +2554,8 @@ async function capturePlan(query: string, params: BoundParam[], mode: "estimated
   const pool = await getDiagPool();
   const setting = mode === "estimated" ? "SHOWPLAN_XML" : "STATISTICS XML";
   const tx = pool.transaction();
-  await tx.begin();
+  // begin() without a level would reset the connection to READ COMMITTED.
+  await tx.begin(isolationLevelOf(ctx.profile.conn));
   let sessionReset = false;
   const onAbort = () => {
     tx.rollback().catch(() => {});
@@ -2839,7 +2864,7 @@ async function streamQueryPage(query: string, offset: number, limit: number, par
     if (!streamError) streamError = err;
   });
 
-  await request.query(query);
+  await request.query(withLockTimeout(query));
 
   // A cancel surfaces here as an error too; that one is expected and ignored.
   if (streamError && !stoppedEarly) throw streamError;
@@ -3737,7 +3762,7 @@ async function handleSampleData(args: SampleDataArgs): Promise<string> {
     const statement = `SELECT TOP (${top}) ${selectList} FROM ${quoted}`;
     await guardStatement(statement, []);
     const dbPool = await getPool();
-    const result = await dbPool.request().query(statement);
+    const result = await dbPool.request().query(withLockTimeout(statement));
     const data = result.recordset ?? [];
     const label = parts.database ? `[${parts.database}].${quoted}` : quoted;
 
