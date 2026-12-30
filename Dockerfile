@@ -14,7 +14,8 @@
 #     -e MSSQL_HTTP_TOKENS_FILE=/run/secrets/mcp_tokens ... mssql-mcp-server
 
 # --- build stage -----------------------------------------------------------
-FROM node:22-alpine AS build
+# Both stages pin the same multi-arch digest; Dependabot keeps it current.
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -23,7 +24,7 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 # --- runtime stage ---------------------------------------------------------
-FROM node:22-alpine
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 ENV NODE_ENV=production \
     MSSQL_HTTP_PORT=8080
 # Patch OS packages and drop npm: the runtime only needs node, and the bundled

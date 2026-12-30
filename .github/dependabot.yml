@@ -15,6 +15,15 @@ updates:
       dev-dependencies:
         dependency-type: development
 
+  # The base image is pinned by digest, so new Node versions arrive only through here.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+
   # Pinned action versions go stale the same way dependencies do.
   - package-ecosystem: github-actions
     directory: "/"
