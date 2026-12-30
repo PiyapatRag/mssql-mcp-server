@@ -207,6 +207,8 @@ database and credentials.
 | `MSSQL_EXPORT_DIR`, `MSSQL_EXPORT_MAX_ROWS` | Enable `mssql_export_query` into this directory | disabled |
 | `MSSQL_VERBOSE_ERRORS` | Return full driver errors (otherwise first line only) | `false` |
 | `MSSQL_REQUEST_TIMEOUT`, `MSSQL_CONNECT_TIMEOUT`, `MSSQL_POOL_MAX`, `MSSQL_APP_NAME` | Driver tuning | `30000`, `15000`, `10`, `mssql-mcp-server` |
+| `MSSQL_ISOLATION_LEVEL` | Isolation level applied to **every** query, to avoid impacting a busy database. `READ UNCOMMITTED` = never takes shared locks (but allows dirty reads); `SNAPSHOT` = consistent non-blocking reads without dirty reads (needs `ALLOW_SNAPSHOT_ISOLATION ON`). Also accepts `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`. Not available with `windows` authentication. Config file: `isolationLevel` | `READ COMMITTED` |
+| `MSSQL_LOCK_TIMEOUT` | Milliseconds a `mssql_query`, custom tool or `mssql_sample_data` statement waits for a lock before failing fast (`SET LOCK_TIMEOUT`) instead of hanging up to `MSSQL_REQUEST_TIMEOUT`. `0` = fail immediately, `-1` = wait forever. Config file: `lockTimeout` | wait forever |
 | `MSSQL_SSH_HOST`, `_PORT`, `_USER`, `_KEY`, `_PASSPHRASE`, `_PASSWORD`, `_AGENT` | SSH tunnel to reach the server | - |
 | `MSSQL_TRANSPORT`, `MSSQL_HTTP_*`, `MSSQL_OTEL_TRACING` | [HTTP transport](#http-transport) and [tracing](#observability) | `stdio` |
 | `MSSQL_CONFIG`, `MSSQL_ENV_FILE`, `MSSQL_ROLE` | Config file, `.env` path, active role | - |
